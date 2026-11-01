@@ -129,8 +129,9 @@ async function bootstrap(): Promise<void> {
   // takes effect without wiping the profile. This runs ONLY at worker
   // start, before ensureConnected below opens the first stream, so there is
   // never a live connection to stop: what makes a re-bake land on a RUNNING
-  // rig is `nymeria browser configure` restarting it, not anything here (an
-  // SSE-connected MV3 worker does not recycle on its own).
+  // rig is `nymeria browser configure` restarting it, not anything here (a
+  // connected worker stays alive for as long as the stream delivers bytes,
+  // see touchIdleTimer in connection.ts, so it does not recycle on its own).
   //
   // Wrapped because everything after it is the worker's whole job: a
   // chrome.storage rejection here must not cost the heartbeat alarm and the

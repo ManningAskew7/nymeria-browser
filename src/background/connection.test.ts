@@ -304,3 +304,153 @@ describe('login input is handled but never journalled', () => {
     expect(vi.mocked(handleLoginInput)).not.toHaveBeenCalled()
   })
 })
+
+/**
+ * Chrome stops an MV3 service worker 30 s after its last event or extension
+ * API call, and an open streaming fetch is not on the list of things that
+ * extend it. On an idle stream the backend sends only `: keepalive` comment
+ * frames, which carry no data and so used to trigger no API call at all: the
+ * worker died 30 s after every connect and the heartbeat alarm re-woke it a
+ * minute later (measured 2026-11-01 on the headless rig: sixty reconnects an
+ * hour, roster "disconnected" half of every minute). Every received chunk,
+ * keepalive or not, now touches an extension API so the timer resets for as
+ * long as bytes keep arriving.
+ */
+describe('worker lifetime', () => {
+  afterEach(async () => {
+    await stopConnection()
+    vi.mocked(whoami).mockReset()
+    vi.mocked(recordEvent).mockReset()
+    vi.mocked(dispatchBrowserCommand).mockReset()
+    vi.unstubAllGlobals()
+  })
+
+  /** Feed the reader one chunk per argument, then let the connection drain. */
+  async function deliver(...chunks: string[]): Promise<void> {
+    vi.mocked(whoami).mockResolvedValue({ user_id: 'u1' } as never)
+    const encoder = new TextEncoder()
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(encoder.encode(chunk))
+        controller.close()
+      },
+    })
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, body }) as unknown as Response))
+    await startConnection()
+  }
+
+  const command = {
+    type: 'browser_command',
+    thread_id: 't1',
+    command_id: 'cmd-k',
+    command_type: 'health',
+    args: {},
+    timeout_seconds: 10,
+  }
+
+  it('touches an extension API on a keepalive-only chunk, which has no event to journal', async () => {
+    await deliver(': keepalive\n\n')
+
+    expect(chrome.runtime.getPlatformInfo).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(recordEvent)).not.toHaveBeenCalled()
+    expect(vi.mocked(dispatchBrowserCommand)).not.toHaveBeenCalled()
+  })
+
+  it('touches it once per received chunk, data frames included', async () => {
+    await deliver(
+      `data: ${JSON.stringify({ type: 'todo_completed', thread_id: 't1' })}\n\n`,
+      ': keepalive\n\n',
+      ': keepalive\n\n',
+    )
+
+    expect(chrome.runtime.getPlatformInfo).toHaveBeenCalledTimes(3)
+  })
+
+  it('a touch that throws never costs the stream the frames behind it, and is diagnosed once', async () => {
+    vi.mocked(chrome.runtime.getPlatformInfo).mockImplementation(() => {
+      throw new Error('no runtime')
+    })
+    const warn = vi.spyOn(backgroundLogger, 'warn').mockImplementation(() => {})
+
+    try {
+      await deliver(': keepalive\n\n', `data: ${JSON.stringify(command)}\n\n`)
+
+      expect(vi.mocked(dispatchBrowserCommand)).toHaveBeenCalledTimes(1)
+      // Two chunks, two failing touches, ONE line: the failure repeats per
+      // chunk, so repeating the log would drown the worker's own output.
+      const touchWarnings = warn.mock.calls.filter((call) => String(call[0]).includes('idle-timer'))
+      expect(touchWarnings).toHaveLength(1)
+      expect(String(touchWarnings[0]?.[1])).toMatch(/no runtime/)
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
+  it('touches per CHUNK, not per frame: a frame split across two chunks touches twice', async () => {
+    // A large frame (an upload envelope) can take longer than Chrome's 30 s
+    // to stream in; a per-frame touch would leave the worker untouched for
+    // all of it.
+    const frame = `data: ${JSON.stringify({ type: 'todo_completed', thread_id: 't1' })}\n\n`
+    const cut = Math.floor(frame.length / 2)
+
+    await deliver(frame.slice(0, cut), frame.slice(cut))
+
+    expect(chrome.runtime.getPlatformInfo).toHaveBeenCalledTimes(2)
+    expect(vi.mocked(recordEvent)).toHaveBeenCalledTimes(1)
+  })
+
+  it('an open stream that goes silent gets no touches: liveness follows bytes, never a timer', async () => {
+    // A timer would keep a stalled stream's worker alive indefinitely, and
+    // with `running` true the heartbeat alarm never reconnects, so on the
+    // idle rig letting the worker die IS the stall recovery.
+    vi.useFakeTimers()
+    try {
+      vi.mocked(whoami).mockResolvedValue({ user_id: 'u1' } as never)
+      const encoder = new TextEncoder()
+      let controller: ReadableStreamDefaultController<Uint8Array> | undefined
+      const body = new ReadableStream<Uint8Array>({
+        start(c) {
+          controller = c
+          c.enqueue(encoder.encode(': keepalive\n\n'))
+        },
+      })
+      vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, body }) as unknown as Response))
+
+      const connecting = startConnection()
+      await vi.waitFor(() => expect(chrome.runtime.getPlatformInfo).toHaveBeenCalledTimes(1))
+      await vi.advanceTimersByTimeAsync(5 * 60_000)
+
+      expect(chrome.runtime.getPlatformInfo, 'five silent minutes must add no touch').toHaveBeenCalledTimes(1)
+      controller?.close()
+      await connecting
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('attaches a rejection handler to the touch, so a failing API never surfaces as an unhandled rejection', async () => {
+    // Observed on the promise the touch gets back, from a PLAIN function:
+    // a vi.fn tracks any promise it returns for `mock.settledResults` by
+    // attaching its own handler, which both marks the promise handled and
+    // swallows the real-world unhandled rejection (measured while writing
+    // this: with the handler deleted, a mocked getPlatformInfo left the
+    // whole run green and silent). Promise.prototype.catch calls
+    // `this.then(undefined, onRejected)` by property lookup, so one `then`
+    // override sees both routes.
+    let handled = false
+    chrome.runtime.getPlatformInfo = (() => {
+      const rejected = Promise.reject(new Error('no runtime'))
+      const nativeThen = rejected.then.bind(rejected)
+      rejected.then = ((onFulfilled, onRejected) => {
+        if (onRejected) handled = true
+        return nativeThen(onFulfilled, onRejected)
+      }) as typeof rejected.then
+      return rejected
+    }) as typeof chrome.runtime.getPlatformInfo
+
+    await deliver(': keepalive\n\n', `data: ${JSON.stringify(command)}\n\n`)
+
+    expect(handled, 'the touch must attach a rejection handler').toBe(true)
+    expect(vi.mocked(dispatchBrowserCommand)).toHaveBeenCalledTimes(1)
+  })
+})

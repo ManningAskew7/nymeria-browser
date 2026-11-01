@@ -348,6 +348,30 @@ rosters and refusals can tell the two kinds apart. Consequences:
   absent means unknown, never OK. First QA round after any fresh install:
   confirm the user actually clicked Enable + Allow (this bit us 2026-08-15:
   round 1 read as a feature failure and was just the missing grant).
+- MV3 worker LIFETIME on an idle stream (v0.30.0, 2026-11-01): Chrome stops
+  the worker 30 s after its last event or extension API call, and an open
+  streaming fetch is NOT on the documented list of lifetime extenders (a
+  WebSocket is, since 116; an attached `chrome.debugger` session is, since
+  118). The backend's idle stream carries only `: keepalive` comment frames,
+  which `frameToData` drops, so before v0.30.0 the read loop made no API
+  call and the worker died 30 s after EVERY connect, the 1-minute heartbeat
+  alarm re-woke it, and the backend roster read "disconnected" half of
+  every minute (measured on the headless rig, CfT 153: sixty reconnects an
+  hour; the backend's 75 s dispatch hold hid it as a ~30 s first-call wait,
+  which is why nobody noticed for two months). `connection.ts::touchIdleTimer`
+  now calls `chrome.runtime.getPlatformInfo` on EVERY received chunk,
+  keepalive included. Chunk-driven on purpose, not a `setInterval`, and
+  per CHUNK not per parsed frame: liveness follows bytes actually
+  received, so on the idle rig a stream that goes silent still lets the
+  worker die and the alarm reconnect, instead of a timer holding a dead
+  stream open forever, and a slow multi-MB frame keeps it alive while it
+  streams in. Known limit: the read loop has no read timeout, so a
+  half-open stream on a DESKTOP (whose tab and navigation listeners keep
+  the worker alive while the user browses) still stalls until something
+  kills the worker (main-repo backlog #508). Do not "simplify" it into a
+  timer, and do not gate it on data frames. Pinned by the `worker
+  lifetime` block in `connection.test.ts`, mutation-checked: a timer added
+  on top and a per-frame touch both fail it.
 - MV3 worker recycles: state is in-memory per worker; backend dispatch
   rides a 75s post-disconnect grace (#172), and a backend RESTART gets its
   own startup grace (#176 pass: a dispatch in the first ~75s of backend
@@ -642,7 +666,7 @@ rosters and refusals can tell the two kinds apart. Consequences:
   (pointer-events, covered-point) CLEAR the stamp, since the taught point
   is live geometry the gate would wrongly refuse (tab-wide until the next
   capture, accepted residual). A worker death cannot silently orphan an
-  attach in practice: Chrome 116+ keeps the worker alive while a
+  attach in practice: Chrome 118+ keeps the worker alive while a
   `chrome.debugger` session is attached, so the linger normally gets to
   run. Test traps: `describePoint` returns `{target, viewport}` (the
   act.test elementFromPoint fixture returns that wrapper, with

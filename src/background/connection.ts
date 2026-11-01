@@ -33,6 +33,56 @@ function clearRetry(): void {
 }
 
 /**
+ * Reset Chrome's MV3 idle timer for every chunk the stream delivers.
+ *
+ * Chrome stops an extension service worker 30 s after its last event or
+ * extension API call, and an open streaming fetch body is not on the
+ * documented list of things that extend that (a WebSocket is, since 116;
+ * an attached chrome.debugger session is, since 118). On an idle stream the
+ * backend sends only `: keepalive` comment frames, which frameToData drops,
+ * so the read loop below used to make no API call at all: the worker died
+ * 30 s after EVERY connect and the heartbeat alarm re-woke it a minute
+ * later. Measured 2026-11-01 on the headless rig (Chrome for Testing 153),
+ * sampling the DevTools target list every 2 s: worker present at the first
+ * sample 07:27:15, gone 07:27:31, present 07:28:00, gone 07:28:30, sixty
+ * reconnects an hour, and the backend's roster read "disconnected" half of
+ * every minute while its 75 s dispatch hold hid the gap as a ~30 s
+ * first-call wait. Any extension API call resets the timer; getPlatformInfo
+ * is the cheapest side-effect-free one. The backend's 10 s keepalive cadence
+ * is therefore load-bearing for the worker's life.
+ *
+ * Chunk-driven on purpose, not a setInterval, and per CHUNK rather than per
+ * parsed frame: liveness follows bytes actually received, so on the idle rig
+ * a stream that goes silent still lets the worker die and the alarm
+ * reconnect, instead of a timer holding a dead stream open forever, and a
+ * large frame that takes longer than 30 s to stream in keeps the worker
+ * alive while it does. (A desktop worker can be kept alive by its tab and
+ * navigation listeners while the user browses, and this loop has no read
+ * timeout of its own, so a half-open stream there still waits on the
+ * worker: main-repo backlog #508.) Fire-and-forget and diagnosed once on
+ * failure, never awaited, because this is bookkeeping and must never cost
+ * the stream a frame.
+ */
+function touchIdleTimer(): void {
+  try {
+    void chrome.runtime.getPlatformInfo().catch(warnTouchOnce)
+  } catch (error) {
+    // An environment without the API (a test double, an exotic build) gets
+    // the old lifetime, never a torn-down stream.
+    warnTouchOnce(error)
+  }
+}
+
+let touchWarned = false
+
+/** Once per worker life: the touch fails on every chunk once it fails at all. */
+function warnTouchOnce(error: unknown): void {
+  if (touchWarned) return
+  touchWarned = true
+  logger.warn('idle-timer touch failed; the worker may idle-stop between events:', error)
+}
+
+/**
  * Why the connection attempt failed, in the user's terms.
  *
  * This string is rendered verbatim in the popup's status card, so it is a
@@ -145,6 +195,7 @@ async function connectOnce(): Promise<void> {
     while (running) {
       const { value, done } = await reader.read()
       if (done) break
+      touchIdleTimer()
       buf += value
       const { frames, rest } = parseSseFrames(buf)
       buf = rest
