@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { raceStandingDialog, standingDialog } from '../dialogs'
 import { clearTabNav, installNavWatch, resetForTests as resetNavWatch } from '../navWatch'
 import { installStatusWatch, resetForTests as resetStatusWatch } from '../statusWatch'
+import { settle } from '../settle'
 import { execNavigate } from './navigate'
 
 // The dialogs seam is mocked so a test can INJECT a dialog opening mid-load;
@@ -13,6 +14,14 @@ vi.mock('../dialogs', async (importOriginal) => {
     raceStandingDialog: vi.fn(actual.raceStandingDialog),
     standingDialog: vi.fn(actual.standingDialog),
   }
+})
+
+// The settle probe runs IN the page over the debugger; its own behaviour is
+// covered in settle.test.ts. Here only the seam matters: when it is asked
+// for, with what bound, and what the command does with its answer.
+vi.mock('../settle', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../settle')>()
+  return { ...actual, settle: vi.fn(actual.settle) }
 })
 
 const TAB = 1
@@ -84,11 +93,16 @@ beforeEach(() => {
   resetStatusWatch()
   // Restored to no-op above; the default must be "no dialog ever opens",
   // i.e. the raced work simply resolves.
+  // Reset, not just re-implemented: a queued `mockImplementationOnce` a test
+  // did not consume would otherwise answer the NEXT test's first race.
+  vi.mocked(raceStandingDialog).mockReset()
+  vi.mocked(settle).mockReset()
   vi.mocked(raceStandingDialog).mockImplementation(async (_tabId, work) => ({
     kind: 'work' as const,
     value: await work,
   }))
   vi.mocked(standingDialog).mockReturnValue(null)
+  vi.mocked(settle).mockResolvedValue({ settled: true, reason: 'quiet', ms: 260 })
 })
 
 afterEach(() => {
@@ -187,8 +201,97 @@ describe('same-document navigation (finding F1)', () => {
     expect(result.ok).toBe(true)
     const data = result.data as { url?: string; complete?: boolean; same_document?: boolean }
     expect(data.url).toBe(target)
-    expect(data.complete).toBe(true)
     expect(data.same_document).toBe(true)
+  })
+
+  /** A route change inside one document: the url moved, nothing loaded. */
+  function routeMove(target: string, titles: { before: string; after: string }) {
+    const nav = wireNav()
+    let settledYet = false
+    vi.mocked(settle).mockImplementation(async () => {
+      settledYet = true
+      return { settled: true, reason: 'quiet', ms: 310 }
+    })
+    const get = vi.fn(async () => ({
+      id: TAB,
+      url: target,
+      title: settledYet ? titles.after : titles.before,
+      status: 'complete',
+    }))
+    ;(chrome.tabs.get as unknown) = get
+    ;(chrome.tabs.update as unknown) = vi.fn(async () => {
+      nav.fragmentUpdated({ tabId: TAB, url: target, frameId: 0 })
+      return { id: TAB, url: target, title: titles.before, status: 'complete' }
+    })
+  }
+
+  it('does not claim a load completed: nothing loaded (#619)', async () => {
+    // `complete: true` was hard-coded here. On a hash route the app has not
+    // even started redrawing when the signal fires, so the one field that
+    // reads as "the page is ready" was asserted about the OLD screen.
+    routeMove('https://portal.example/#/users', { before: 'Home', after: 'Users' })
+
+    const result = await execNavigate({ tab_id: TAB, url: 'https://portal.example/#/users' })
+
+    expect(result.ok).toBe(true)
+    expect(result.data).not.toHaveProperty('complete')
+    expect((result.data as { same_document?: boolean }).same_document).toBe(true)
+  })
+
+  it('waits a bounded moment for the app to redraw, and says how that went (#619)', async () => {
+    routeMove('https://portal.example/#/users', { before: 'Home', after: 'Users' })
+
+    const result = await execNavigate({ tab_id: TAB, url: 'https://portal.example/#/users' })
+
+    expect(settle).toHaveBeenCalledTimes(1)
+    const [tabId, opts] = vi.mocked(settle).mock.calls[0]
+    expect(tabId).toBe(TAB)
+    // Bounded well under the load wait: this is a courtesy pause, not a load.
+    expect(opts?.maxMs).toBeGreaterThan(0)
+    expect(opts?.maxMs).toBeLessThanOrEqual(3_000)
+    expect((result.data as { settled?: unknown }).settled).toEqual({
+      settled: true,
+      reason: 'quiet',
+      ms: 310,
+    })
+  })
+
+  it('reads the title AFTER the redraw pause, not the old screen\'s (#619)', async () => {
+    routeMove('https://portal.example/#/users', { before: 'Home', after: 'Users' })
+
+    const result = await execNavigate({ tab_id: TAB, url: 'https://portal.example/#/users' })
+
+    expect((result.data as { title?: string }).title).toBe('Users')
+  })
+
+  it('names a dialog that opens during the redraw pause instead of riding it out (#619)', async () => {
+    routeMove('https://portal.example/#/users', { before: 'Home', after: 'Users' })
+    const dialog = { type: 'confirm', message: 'Discard changes?', url: 'https://portal.example/' }
+    vi.mocked(raceStandingDialog)
+      .mockImplementationOnce(async (_tabId, work) => ({ kind: 'work' as const, value: await work }))
+      .mockImplementationOnce(async () => ({ kind: 'dialog' as const, dialog }) as never)
+
+    const result = await execNavigate({ tab_id: TAB, url: 'https://portal.example/#/users' })
+
+    expect(result.ok).toBe(false)
+    expect(result.data).toHaveProperty('dialog')
+  })
+
+  it('pays the redraw pause only on a same-document move, never on a real load (#619)', async () => {
+    const nav = wireNav()
+    installTabsMock({
+      landsOn: TARGET,
+      onUpdate: () => {
+        nav.beforeNavigate({ tabId: TAB, url: TARGET, frameId: 0 })
+        nav.committed({ tabId: TAB, url: TARGET, frameId: 0 })
+      },
+    })
+
+    const result = await execNavigate({ tab_id: TAB, url: TARGET })
+
+    expect(result.ok).toBe(true)
+    expect(settle).not.toHaveBeenCalled()
+    expect(result.data).not.toHaveProperty('settled')
   })
 })
 

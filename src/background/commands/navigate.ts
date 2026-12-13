@@ -15,7 +15,7 @@ import {
 } from '../navWatch'
 import { clear as clearRefs } from '../snapshotRefs'
 import { statusPayload } from '../statusWatch'
-import { TAB_LOAD_WAIT_MS, waitForTabComplete } from '../settle'
+import { DEFAULT_QUIET_MS, TAB_LOAD_WAIT_MS, settle, waitForTabComplete } from '../settle'
 
 // NB `history.ts` (back/forward) still determines its outcome the OLD way
 // (`waitForTabComplete` + url comparison): upgrading it to this module's
@@ -47,6 +47,15 @@ const NAV_START_DEADLINE_MS = 2_000
  * false-fail those, and a false failure aborts the rest of a batch.
  */
 const ERROR_SETTLE_MS = 300
+
+/**
+ * The longest a same-document move waits for the app to redraw (#619). A
+ * synchronous router finishes in a frame or two and pays the quiet window
+ * only; this bound is for a page that never goes quiet (a ticker, a
+ * spinner), where waiting longer would buy nothing. Far below the load wait
+ * on purpose: nothing is loading.
+ */
+const SAME_DOCUMENT_SETTLE_MAX_MS = 2_000
 
 function isAllowedUrl(raw: string): boolean {
   try {
@@ -233,20 +242,43 @@ export async function execNavigate(args: unknown): Promise<CommandResult> {
           ...statusPayload(a.tab_id, t0, [nav.url, (finalTab ?? tab)?.url]),
         },
       }
-    case 'same-document':
-      // A fragment or history-API move: no document load, nothing to wait
-      // for, the tab is already there.
+    case 'same-document': {
+      // A fragment or history-API move: no document load, so there is no
+      // load to wait for. But on a hash or pushState ROUTE the app redraws
+      // after this signal, and returning at once reported the OLD screen:
+      // its title, under a hard-coded `complete: true`, with the previous
+      // blade still fully rendered for the next read to match (#619).
+      //
+      // So the move gets one bounded settle (DOM quiet), and the title is
+      // read after it. This is a courtesy pause, not a guarantee: an app
+      // that fetches before it redraws is quiet while the request is in
+      // flight, so `settled` can read true on the old screen. `complete` is
+      // therefore not asserted at all here, and the backend tells the reader
+      // to confirm arrival with a destination-only condition.
+      //
+      // Raced against a dialog like the load wait above: a route guard's
+      // "discard changes?" suspends the page, and the settle probe would ride
+      // its whole deadline against a cause standing right there.
+      const settled = await raceStandingDialog(
+        a.tab_id,
+        settle(a.tab_id, { quietMs: DEFAULT_QUIET_MS, maxMs: SAME_DOCUMENT_SETTLE_MAX_MS }),
+      )
+      if (settled.kind === 'dialog') return dialogResult(settled.dialog)
+      const settledDialog = standingDialog(a.tab_id)
+      if (settledDialog) return dialogResult(settledDialog)
+      const after = (await chrome.tabs.get(a.tab_id).catch(() => null)) ?? finalTab ?? tab
       return {
         ok: true,
         status: 'success',
         data: {
           tab_id: a.tab_id,
-          url: (finalTab ?? tab)?.url ?? nav.url,
-          title: (finalTab ?? tab)?.title,
-          complete: true,
+          url: after?.url ?? nav.url,
+          title: after?.title,
           same_document: true,
+          settled: settled.value,
         },
       }
+    }
     case 'pending':
       // Started and still in flight at the deadline: a slow site, not a
       // failure (a false failure aborts the rest of a batch). Nothing is

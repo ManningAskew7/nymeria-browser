@@ -929,6 +929,18 @@ rosters and refusals can tell the two kinds apart. Consequences:
   needs several round trips, a commit between the tree and the probe withholds
   it (`withProbeWorld` rebuilds its world in the new document, so the wrong
   answer would be silent).
+- A SAME-DOCUMENT navigate (hash or pushState route; `navigate.ts`, #619,
+  v0.33.0) gets one bounded settle (DOM quiet, 2s cap), reads the title
+  AFTER it, reports `settled`, and asserts NO `complete`: nothing loaded,
+  and the old hard-coded `complete: true` plus an immediate return
+  described the previous screen (stale title, old blade still rendered for
+  the next `wait_for_text` to match). The settle is a courtesy, not a
+  guarantee: an app that FETCHES before it redraws is quiet while the
+  request is in flight, so `settled: true` can still be the old screen.
+  The backend says so outside the fence; never upgrade this branch to an
+  "arrived" claim without a destination-side signal. The settle is raced
+  against a standing dialog like the load wait (a route guard's confirm
+  suspends the page and the probe would ride its whole deadline).
 - `GLOBAL_READ_SNIPPET` (`worlds.ts`) is the ONE way a probe body reads a
   global: own descriptor first, `Window.prototype` second, never bare and never
   by chain walk, because `<img name="x">` writes into the WindowProperties
