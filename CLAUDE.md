@@ -551,6 +551,20 @@ rosters and refusals can tell the two kinds apart. Consequences:
   clickable" note. Keep that count structured; the backend must never
   derive it from tree text, which is page content and could forge a
   ref-shaped line into the region outside the fence.
+- Tree lines carry control STATE after the value and before the ref
+  (#617, v0.31.0; `renderState` in snapshot.ts): `[checked]`,
+  `[checked=mixed]`, `[pressed]`, `[selected]`, `[expanded]` /
+  `[collapsed]`, `[disabled]`, `[focused]`, `[required]`, `[readonly]`,
+  `[invalid]`. Only a TRUE state is marked, except `expanded`, which is
+  news both ways. Traps: CDP sends `checked` and `pressed` as tristate
+  STRINGS ("true" / "false" / "mixed"), so `propBool` reads nothing for
+  them; `invalid` is a token that reads "false" on every valid field;
+  with nothing focused the DOCUMENT is, so document roles never get
+  `[focused]`; and state stays OUT of the ref fingerprint (role + name),
+  or a tick would stale the ref that made it. The payload flag
+  `state_markers: true` is what lets the backend read "no marker" as
+  "off": against a build without it, the backend says an unmarked
+  control proves nothing.
 - Scrolling a pane that mints no ref (#208): `css=` targets already
   worked and nothing said so; inside a frame, where selectors cannot
   reach, the frame's own document ref is now the handle. A DOCUMENT

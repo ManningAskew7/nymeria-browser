@@ -103,6 +103,14 @@ const STRUCTURAL_ROLES = new Set([
   'text',
 ])
 
+/** The AX roles that are a DOCUMENT rather than a control (#208). They mint
+ *  refs only because Chrome marks documents focusable, and a document ref
+ *  does exactly one useful thing: `scroll` wheels inside it. Kept minting
+ *  (it is the only handle a static in-frame pane has), but counted apart so
+ *  a read can say "scrollable, nothing clickable" instead of leaving the
+ *  reader to infer it from a ref count that looks healthy. */
+const DOCUMENT_ROLES = new Set(['RootWebArea', 'WebArea'])
+
 function strVal(av?: AXValue): string {
   if (!av) return ''
   if (typeof av.value === 'string') return av.value
@@ -153,6 +161,69 @@ function renderName(node: AXNode): string {
 function renderValue(node: AXNode): string {
   const value = strVal(node.value).trim()
   return value ? ` value="${escapeQuoted(value.slice(0, 200))}"` : ''
+}
+
+/** One property's raw value, or undefined when the node does not carry it. */
+function propValue(props: AXProperty[] | undefined, name: string): unknown {
+  if (!props) return undefined
+  for (const p of props) if (p.name === name) return p.value?.value
+  return undefined
+}
+
+/**
+ * A tristate property (`checked`, `pressed`). CDP sends these as the STRINGS
+ * "true" / "false" / "mixed", never as booleans, which is why `propBool`
+ * cannot read them: it rendered nothing for exactly the ticked-checkbox case
+ * (#617). A boolean is accepted too, so a Chrome that changes its mind does
+ * not silently blank the marker again.
+ */
+function propTristate(props: AXProperty[] | undefined, name: string): 'true' | 'mixed' | undefined {
+  const v = propValue(props, name)
+  if (v === true || v === 'true') return 'true'
+  if (v === 'mixed') return 'mixed'
+  return undefined
+}
+
+/**
+ * The state markers for one tree line (#617): what a control IS right now,
+ * as opposed to what it is called. Without them a ticked checkbox and an
+ * unticked one render identically, and every "did my click land" check costs
+ * a screenshot. Only a TRUE state is marked (an unticked box is simply
+ * unmarked), with one exception: `expanded` is news both ways, since
+ * `[collapsed]` says "this opens something" where no marker says it does not.
+ *
+ * These are read from the browser-computed accessibility properties and
+ * rendered OUTSIDE the quoted name, so a page cannot forge one by writing
+ * "[checked]" into a label. They are deliberately NOT part of the ref
+ * fingerprint (role + name): a tick must never stale the ref that made it.
+ *
+ * The order is fixed here, never CDP's property order, so two reads of one
+ * page diff cleanly.
+ */
+function renderState(node: AXNode, role: string): string {
+  const props = node.properties
+  if (!props || props.length === 0) return ''
+  const marks: string[] = []
+  const checked = propTristate(props, 'checked')
+  if (checked) marks.push(checked === 'mixed' ? '[checked=mixed]' : '[checked]')
+  const pressed = propTristate(props, 'pressed')
+  if (pressed) marks.push(pressed === 'mixed' ? '[pressed=mixed]' : '[pressed]')
+  if (propBool(props, 'selected')) marks.push('[selected]')
+  const expanded = propBool(props, 'expanded')
+  if (expanded !== undefined) marks.push(expanded ? '[expanded]' : '[collapsed]')
+  if (propBool(props, 'disabled')) marks.push('[disabled]')
+  // With nothing focused, the DOCUMENT is: marking it would put `[focused]`
+  // on nearly every read's first line and teach the reader to skip it.
+  if (propBool(props, 'focused') && !DOCUMENT_ROLES.has(role)) marks.push('[focused]')
+  if (propBool(props, 'required')) marks.push('[required]')
+  if (propBool(props, 'readonly')) marks.push('[readonly]')
+  // `invalid` is a token: Chrome reports "false" on every valid field, and
+  // "true" (or "spelling" / "grammar" on older builds) when validation failed.
+  const invalid = propValue(props, 'invalid')
+  if (invalid === true || (typeof invalid === 'string' && invalid !== '' && invalid !== 'false')) {
+    marks.push('[invalid]')
+  }
+  return marks.length ? ` ${marks.join(' ')}` : ''
 }
 
 /**
@@ -235,7 +306,7 @@ function formatTree(
         })
         refMarker = ` [ref=@${refId}]`
       }
-      line = `${'  '.repeat(depth)}- ${role}${name}${value}${refMarker}`
+      line = `${'  '.repeat(depth)}- ${role}${name}${value}${renderState(node, role)}${refMarker}`
       lines.push(line)
     }
     const childIds = node.childIds ?? []
@@ -245,14 +316,6 @@ function formatTree(
   for (const id of rootIds) walk(id, 0)
   return { text: lines.join('\n'), refs, nextCounter: refCounter, hiddenDropped }
 }
-
-/** The AX roles that are a DOCUMENT rather than a control (#208). They mint
- *  refs only because Chrome marks documents focusable, and a document ref
- *  does exactly one useful thing: `scroll` wheels inside it. Kept minting
- *  (it is the only handle a static in-frame pane has), but counted apart so
- *  a read can say "scrollable, nothing clickable" instead of leaving the
- *  reader to infer it from a ref count that looks healthy. */
-const DOCUMENT_ROLES = new Set(['RootWebArea', 'WebArea'])
 
 function countControlRefs(refs: Map<string, RefTarget>): number {
   let n = 0
@@ -875,6 +938,12 @@ export async function execSnapshot(args: unknown): Promise<CommandResult> {
         // exists to stop. The backend picks region-shaped copy when it scoped
         // (#212 review round).
         control_ref_count: countControlRefs(allRefs),
+        // #617: this build marks control state on tree lines (`[checked]`,
+        // `[selected]`, `[collapsed]`...). The backend teaches "an unmarked
+        // checkbox is unticked", which is false for a build that marks
+        // nothing, so it needs to know which kind of read it is holding: with
+        // this flag absent it says an unmarked control proves nothing.
+        state_markers: true,
         // How many the SCOPE SELECTOR matched, so the backend can say the read
         // is rooted at the first of them. Absent on a ref scope, which names
         // one element by construction.

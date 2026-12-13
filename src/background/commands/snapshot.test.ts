@@ -97,6 +97,166 @@ describe('formatTree', () => {
   })
 })
 
+/** One AX property as CDP sends it: `{ name, value: { type, value } }`. */
+function prop(name: string, value: unknown): { name: string; value: { value: unknown } } {
+  return { name, value: av(value) }
+}
+
+/** A one-control tree: the root and one node carrying `properties`. */
+function controlLine(role: string, properties: unknown[], detail: 'interactive' | 'full' = 'interactive'): string {
+  const nodes = [
+    { nodeId: '1', role: av('RootWebArea'), name: av('root'), childIds: ['2'] },
+    { nodeId: '2', role: av(role), name: av('Thing'), backendDOMNodeId: 7, parentId: '1', properties },
+  ]
+  const { text } = formatTree(nodes as never, ['1'], detail)
+  return text.split('\n')[1].trim()
+}
+
+describe('formatTree control state (#617)', () => {
+  // CDP sends `checked` and `pressed` as TRISTATE STRINGS, never booleans:
+  // the reader that only accepted booleans rendered nothing for exactly the
+  // checkbox case this item was filed for.
+  it('marks a ticked checkbox, sent as the tristate string CDP uses', () => {
+    expect(controlLine('checkbox', [prop('checked', 'true')])).toBe(
+      '- checkbox "Thing" [checked] [ref=@e1]',
+    )
+  })
+
+  it('leaves an unticked checkbox unmarked, so the marker alone carries the answer', () => {
+    expect(controlLine('checkbox', [prop('checked', 'false')])).toBe('- checkbox "Thing" [ref=@e1]')
+  })
+
+  it('names the mixed state rather than rounding it to ticked', () => {
+    expect(controlLine('checkbox', [prop('checked', 'mixed')])).toBe(
+      '- checkbox "Thing" [checked=mixed] [ref=@e1]',
+    )
+    expect(controlLine('button', [prop('pressed', 'mixed')])).toBe(
+      '- button "Thing" [pressed=mixed] [ref=@e1]',
+    )
+  })
+
+  it('marks the selected radio and leaves its siblings bare', () => {
+    const nodes = [
+      { nodeId: '1', role: av('RootWebArea'), name: av('root'), childIds: ['2', '3', '4'] },
+      { nodeId: '2', role: av('radio'), name: av('One'), backendDOMNodeId: 2, parentId: '1', properties: [prop('checked', 'false')] },
+      { nodeId: '3', role: av('radio'), name: av('Two'), backendDOMNodeId: 3, parentId: '1', properties: [prop('checked', 'true')] },
+      { nodeId: '4', role: av('radio'), name: av('Three'), backendDOMNodeId: 4, parentId: '1', properties: [prop('checked', 'false')] },
+    ]
+    const { text } = formatTree(nodes as never, ['1'], 'interactive')
+    expect(text.split('\n').slice(1).map((l) => l.trim())).toEqual([
+      '- radio "One" [ref=@e1]',
+      '- radio "Two" [checked] [ref=@e2]',
+      '- radio "Three" [ref=@e3]',
+    ])
+  })
+
+  it('marks a pressed toggle button', () => {
+    expect(controlLine('button', [prop('pressed', 'true')])).toBe('- button "Thing" [pressed] [ref=@e1]')
+    expect(controlLine('button', [prop('pressed', 'false')])).toBe('- button "Thing" [ref=@e1]')
+  })
+
+  it('marks a selected tab or option, sent as a boolean', () => {
+    expect(controlLine('tab', [prop('selected', true)])).toBe('- tab "Thing" [selected] [ref=@e1]')
+    expect(controlLine('tab', [prop('selected', false)])).toBe('- tab "Thing" [ref=@e1]')
+  })
+
+  it('says expanded AND collapsed, because a section that can open is news either way', () => {
+    expect(controlLine('button', [prop('expanded', true)])).toBe('- button "Thing" [expanded] [ref=@e1]')
+    expect(controlLine('button', [prop('expanded', false)])).toBe('- button "Thing" [collapsed] [ref=@e1]')
+    // No `expanded` property at all: the control does not open anything.
+    expect(controlLine('button', [])).toBe('- button "Thing" [ref=@e1]')
+  })
+
+  it('marks a disabled control, which still carries its ref', () => {
+    expect(controlLine('button', [prop('disabled', true)])).toBe('- button "Thing" [disabled] [ref=@e1]')
+  })
+
+  it('marks focus, required, read-only and a failed validation', () => {
+    expect(controlLine('textbox', [prop('focused', true)])).toBe('- textbox "Thing" [focused] [ref=@e1]')
+    expect(controlLine('textbox', [prop('required', true)])).toBe('- textbox "Thing" [required] [ref=@e1]')
+    expect(controlLine('textbox', [prop('readonly', true)])).toBe('- textbox "Thing" [readonly] [ref=@e1]')
+    expect(controlLine('textbox', [prop('invalid', 'true')])).toBe('- textbox "Thing" [invalid] [ref=@e1]')
+    // Chrome reports `invalid: "false"` on every valid form field.
+    expect(controlLine('textbox', [prop('invalid', 'false'), prop('focused', false)])).toBe(
+      '- textbox "Thing" [ref=@e1]',
+    )
+  })
+
+  it('never marks the document as focused: with nothing focused, the document is', () => {
+    const nodes = [
+      { nodeId: '1', role: av('RootWebArea'), name: av('root'), backendDOMNodeId: 1, properties: [prop('focusable', true), prop('focused', true)] },
+    ]
+    const { text } = formatTree(nodes as never, ['1'], 'interactive')
+    expect(text).toBe('- RootWebArea "root" [ref=@e1]')
+  })
+
+  it('renders several states in one fixed order, after the value and before the ref', () => {
+    const nodes = [
+      { nodeId: '1', role: av('RootWebArea'), name: av('root'), childIds: ['2'] },
+      {
+        nodeId: '2',
+        role: av('combobox'),
+        name: av('Country'),
+        value: av('Australia'),
+        backendDOMNodeId: 7,
+        parentId: '1',
+        // Deliberately not in render order: the order is ours, not CDP's.
+        properties: [prop('required', true), prop('disabled', true), prop('expanded', false), prop('focused', true)],
+      },
+    ]
+    const { text } = formatTree(nodes as never, ['1'], 'interactive')
+    expect(text.split('\n')[1].trim()).toBe(
+      '- combobox "Country" value="Australia" [collapsed] [disabled] [focused] [required] [ref=@e1]',
+    )
+  })
+
+  it('marks state on a node that mints no ref', () => {
+    // A tree row is not in the interactive set and is not focusable here.
+    expect(controlLine('treeitem', [prop('expanded', true), prop('selected', true)], 'full')).toBe(
+      '- treeitem "Thing" [selected] [expanded]',
+    )
+  })
+
+  it('keeps state OUT of the ref fingerprint, or the tick would stale the ref that made it', () => {
+    const tree = (checked: string) =>
+      formatTree(
+        [
+          { nodeId: '1', role: av('RootWebArea'), name: av('root'), childIds: ['2'] },
+          { nodeId: '2', role: av('checkbox'), name: av('Account enabled'), backendDOMNodeId: 7, parentId: '1', properties: [prop('checked', checked)] },
+        ] as never,
+        ['1'],
+        'interactive',
+      )
+    const before = tree('false')
+    const after = tree('true')
+    expect(before.text).not.toContain('[checked]')
+    expect(after.text).toContain('[checked]')
+    expect(after.refs.get('e1')).toStrictEqual(before.refs.get('e1'))
+    expect(after.refs.get('e1')).toStrictEqual({
+      backendNodeId: 7,
+      frameTargetId: undefined,
+      frameUrl: undefined,
+      role: 'checkbox',
+      name: 'Account enabled',
+    })
+  })
+
+  it('ignores a state value of a shape CDP does not send', () => {
+    expect(controlLine('checkbox', [prop('checked', 'yes'), prop('selected', 'true'), prop('disabled', 1)])).toBe(
+      '- checkbox "Thing" [ref=@e1]',
+    )
+  })
+
+  it('cannot be forged from a name: a page that writes a marker into its label stays quoted', () => {
+    const nodes = [
+      { nodeId: '1', role: av('RootWebArea'), name: av('root'), childIds: ['2'] },
+      { nodeId: '2', role: av('checkbox'), name: av('Agree [checked]'), backendDOMNodeId: 7, parentId: '1', properties: [prop('checked', 'false')] },
+    ]
+    const { text } = formatTree(nodes as never, ['1'], 'interactive')
+    expect(text.split('\n')[1].trim()).toBe('- checkbox "Agree [checked]" [ref=@e1]')
+  })
+})
+
 describe('execSnapshot', () => {
   it('stores refs in the per-tab cache for later chrome_act lookups', async () => {
     const nodes = [
@@ -168,6 +328,9 @@ describe('execSnapshot', () => {
     const data = (result as { data: Record<string, unknown> }).data
     expect(data.ref_count).toBe(2)
     expect(data.control_ref_count).toBe(1)
+    // #617: tells the backend this build marks control state, so "no
+    // marker" can be read as "off" (it says so only when this is true).
+    expect(data.state_markers).toBe(true)
   })
 })
 
