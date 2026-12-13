@@ -1,5 +1,5 @@
 import type { CommandResult } from '../../shared/types'
-import { readSince as consoleSince } from '../consoleBuffer'
+import { compactForResult, readSince as consoleSince } from '../consoleBuffer'
 import {
   CdpCallTimeout,
   frameIdOf,
@@ -155,6 +155,10 @@ const SHADOW_WALK_EVERY_N_POLLS = 5
  *  recognise a condition that can never come true without parsing prose. */
 const INVALID_SELECTOR_PREFIX = 'not a valid '
 const MAX_CONSOLE_IN_RESULT = 5
+/** How much of one console message an act result carries (#618). Enough for
+ *  an error's message and the head of a stack or a logged object; the whole
+ *  text stays in the buffer for `chrome_console`. */
+const MAX_CONSOLE_TEXT_CHARS = 400
 /**
  * How long verification waits for a STARTED navigation to commit before
  * reporting it as pending instead. Paid only when a navigation the action
@@ -624,10 +628,18 @@ function localDiagnostics(
   startedAt: number,
   pageUrl: string | null,
 ): Record<string, unknown> {
-  const errors = consoleSince(tabId, startedAt, { only_errors: true, limit: MAX_CONSOLE_IN_RESULT })
+  // Every error in the window is read, THEN compacted: limiting first would
+  // let one message repeated five times fill the list and hide the rest.
+  const { entries: errors, total: errorsTotal } = compactForResult(
+    consoleSince(tabId, startedAt, { only_errors: true }),
+    { limit: MAX_CONSOLE_IN_RESULT, maxChars: MAX_CONSOLE_TEXT_CHARS },
+  )
   const { entries, keptTotal, omitted } = classifiedFailures(tabId, startedAt, pageUrl)
   return {
     ...(errors.length ? { console_errors: errors } : {}),
+    // Distinct messages, emitted only when the cap cut some (the same rule
+    // as `failed_requests_total` below).
+    ...(errorsTotal > errors.length ? { console_errors_total: errorsTotal } : {}),
     ...(entries.length ? { failed_requests: entries } : {}),
     // Emitted ONLY when the cap actually cut something, so an uncut answer
     // keeps its shape and this never becomes always-on furniture (the same
@@ -2818,9 +2830,15 @@ async function buildVerification(v: VerificationInput): Promise<Record<string, u
     ...(focused ? { focused } : {}),
     input: v.inputMode,
     ...(v.settleResult ? { settled: v.settleResult } : {}),
+    // The verdict (`input_delivered`, `found`, `dom_mutations`, `hit`,
+    // `clicked_through`...) goes BEFORE the diagnostics (#618). The backend
+    // shows a capped prefix of this object, so whatever is last is what a
+    // noisy page pushes out of view, and that must never be the fields that
+    // say whether the action worked. `extra` never carries a diagnostics
+    // key, so the order change moves nothing but position.
+    ...(v.extra ?? {}),
     ...diagnostics,
     ...(enrichmentSkipped ? { budget_clamped: true } : {}),
-    ...(v.extra ?? {}),
   }
 }
 

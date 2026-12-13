@@ -863,6 +863,71 @@ describe('verification payload', () => {
     expect(errors.map((e) => e.text)).toEqual(['POST /cart 500'])
   })
 
+  it('cuts a long console error and collapses repeats, so a noisy page cannot bury the verdict (#618)', async () => {
+    setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
+    installCdpMock()
+
+    const pending = execAct({ tab_id: TAB, action: 'click', ref: '@e1' })
+    const dump = '{"trace":"' + 'x'.repeat(9000) + '"}'
+    pushConsole(TAB, { level: 'error', text: dump, ts: Date.now() + 5 })
+    pushConsole(TAB, { level: 'error', text: dump, ts: Date.now() + 6 })
+    for (let i = 0; i < 6; i += 1) {
+      pushConsole(TAB, { level: 'error', text: `distinct ${i}`, ts: Date.now() + 10 + i })
+    }
+    const result = await pending
+
+    const data = result.data as {
+      console_errors?: { text: string; text_chars?: number; count?: number }[]
+      console_errors_total?: number
+    }
+    const errors = data.console_errors ?? []
+    expect(errors).toHaveLength(5)
+    expect(Math.max(...errors.map((e) => e.text.length))).toBeLessThanOrEqual(400)
+    // Seven distinct messages were raised (the dump twice, six others).
+    expect(data.console_errors_total).toBe(7)
+    expect(JSON.stringify(data).length).toBeLessThan(4000)
+  })
+
+  it('says how long a cut console error really was, and how often it repeated (#618)', async () => {
+    setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
+    installCdpMock()
+
+    const pending = execAct({ tab_id: TAB, action: 'click', ref: '@e1' })
+    const dump = 'D'.repeat(9000)
+    pushConsole(TAB, { level: 'error', text: dump, ts: Date.now() + 5 })
+    pushConsole(TAB, { level: 'error', text: dump, ts: Date.now() + 6 })
+    const result = await pending
+
+    const data = result.data as Record<string, unknown>
+    expect(data.console_errors).toEqual([
+      expect.objectContaining({ text: 'D'.repeat(400), text_chars: 9000, count: 2 }),
+    ])
+    expect(data).not.toHaveProperty('console_errors_total')
+  })
+
+  it('puts the verdict keys ahead of the diagnostics in the payload (#618)', async () => {
+    // The backend caps the JSON it shows; whatever comes last is what a noisy
+    // page pushes into the spill file. That must be the diagnostics, never
+    // the fields that say whether the action worked.
+    setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
+    installCdpMock()
+
+    const pending = execAct({ tab_id: TAB, action: 'click', ref: '@e1' })
+    pushConsole(TAB, { level: 'error', text: 'boom', ts: Date.now() + 5 })
+    const result = await pending
+
+    const keys = Object.keys(result.data as Record<string, unknown>)
+    const diagnosticsAt = keys.indexOf('console_errors')
+    expect(diagnosticsAt).toBeGreaterThan(-1)
+    for (const verdict of ['input_delivered', 'dom_mutations']) {
+      expect(keys, `${verdict} is in a click's payload`).toContain(verdict)
+      expect(keys.indexOf(verdict), `${verdict} comes before console_errors`).toBeLessThan(diagnosticsAt)
+    }
+    // Nothing but the budget marker may follow the diagnostics.
+    const after = keys.slice(diagnosticsAt + 1).filter((k) => !k.startsWith('failed_requests'))
+    expect(after.filter((k) => k !== 'budget_clamped' && k !== 'console_errors_total')).toEqual([])
+  })
+
   it('passes frame attribution and browser advisories through to console_errors (#177)', async () => {
     setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
     installCdpMock()

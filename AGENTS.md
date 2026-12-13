@@ -492,7 +492,18 @@ rosters and refusals can tell the two kinds apart. Consequences:
   full ad-pixel list with the summary ABSENT, meaning "nothing omitted", on
   the two paths where diagnostics are all the agent has. `currentUrl` is a
   `chrome.tabs.get` and never touches the renderer, so it is safe to read
-  before those gates. Since #203
+  before those gates. `console_errors` got the same treatment in #618
+  (v0.32.0, `consoleBuffer.compactForResult`): each text is cut at 400
+  characters with `text_chars` stating the full length (`chrome_console`
+  is the whole-text route), repeats of one message (level, WHOLE text,
+  frame, browser flag) collapse into one entry with `count`, the limit
+  applies AFTER the collapse (limit first and one message logged five
+  times fills the list), and `console_errors_total` counts distinct
+  messages when the cap cut some. `buildVerification` spreads the verdict
+  (`extra`) BEFORE the diagnostics: the backend shows a capped prefix, so
+  whatever is last is what a noisy page pushes into the spill file, and
+  one Entra click's two 9,000-character console dumps had been doing that
+  to `input_delivered` and `dom_mutations`. Since #203
   (v0.15.x) resolved_frame is THREE-state: absent=root, null=frame
   located with an empty URL, string=live URL; both emission sites
   (target-backed + confirmed keyboard) guard `!== undefined`, never

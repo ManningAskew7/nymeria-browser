@@ -123,6 +123,61 @@ export function readSince(
   return applyLimit(out, opts.limit)
 }
 
+/** A console entry as an ACT RESULT carries it: possibly cut and collapsed. */
+export interface CompactConsoleEntry extends ConsoleEntry {
+  /** The message's full length, present only when `text` was cut. */
+  text_chars?: number
+  /** How many times this message was raised, present only when above 1. */
+  count?: number
+}
+
+/**
+ * Shape console entries for an act or batch RESULT (#618).
+ *
+ * A result is a verdict with diagnostics attached, and the backend caps what
+ * it shows: one Entra click logged a ~9,000-character JSON dump twice, which
+ * pushed the fields that say whether the click worked out of view. So here:
+ *
+ *  - identical messages (same level, text, frame and browser flag) collapse
+ *    into one entry carrying `count` and its LATEST occurrence. The whole
+ *    text is compared, before any cut, so two long messages that differ only
+ *    in their tail stay two;
+ *  - the newest `limit` DISTINCT messages are kept, and `total` says how many
+ *    distinct ones there were so a cut list never reads as the whole set;
+ *  - each `text` is cut to `maxChars`, with `text_chars` stating the full
+ *    length. `chrome_console` is the route to the whole message.
+ *
+ * Returns copies: the buffer keeps every entry whole.
+ */
+export function compactForResult(
+  entries: ConsoleEntry[],
+  opts: { limit: number; maxChars: number },
+): { entries: CompactConsoleEntry[]; total: number } {
+  const byKey = new Map<string, CompactConsoleEntry>()
+  for (const e of entries) {
+    const key = JSON.stringify([e.level, e.text, e.frame ?? null, e.browser ?? false])
+    const seen = byKey.get(key)
+    // Re-inserting moves the message to the end, so the map's order is
+    // "by latest occurrence" and the tail slice below is the newest.
+    byKey.delete(key)
+    byKey.set(key, { ...e, ...(seen ? { count: (seen.count ?? 1) + 1 } : {}) })
+  }
+  const distinct = [...byKey.values()]
+  const kept = distinct.slice(Math.max(0, distinct.length - Math.max(0, opts.limit)))
+  return {
+    entries: kept.map((e) => {
+      if (e.text.length <= opts.maxChars) return e
+      let cut = e.text.slice(0, opts.maxChars)
+      // Never end on the first half of a surrogate pair: half a character
+      // does not survive JSON transport as the text it was.
+      const last = cut.charCodeAt(cut.length - 1)
+      if (last >= 0xd800 && last <= 0xdbff) cut = cut.slice(0, -1)
+      return { ...e, text: cut, text_chars: e.text.length }
+    }),
+    total: distinct.length,
+  }
+}
+
 export function clear(tabId: number): void {
   buffers.delete(tabId)
 }

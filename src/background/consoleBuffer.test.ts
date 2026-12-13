@@ -5,7 +5,9 @@ import {
   sendCommand,
 } from './debuggerSession'
 import {
+  compactForResult,
   installCdpConsoleCapture,
+  push,
   read,
   readSince,
   resetForTests as resetConsole,
@@ -222,5 +224,90 @@ describe('console capture', () => {
     consoleCall(emit, 'during', { type: 'error' })
 
     expect(readSince(TAB, actionStart, { only_errors: true }).map((e) => e.text)).toEqual(['during'])
+  })
+})
+
+describe('compactForResult (#618)', () => {
+  const err = (text: string, ts: number, extra: Record<string, unknown> = {}) =>
+    ({ level: 'error' as const, text, ts, ...extra })
+
+  it('cuts a long message and states its full length', () => {
+    const long = 'E'.repeat(9000)
+    const { entries } = compactForResult([err(long, 1)], { limit: 5, maxChars: 400 })
+
+    expect(entries).toHaveLength(1)
+    expect(entries[0].text).toBe('E'.repeat(400))
+    expect(entries[0].text_chars).toBe(9000)
+  })
+
+  it('leaves a message at the limit whole, with no length rider', () => {
+    const { entries } = compactForResult([err('x'.repeat(400), 1)], { limit: 5, maxChars: 400 })
+
+    expect(entries[0].text).toHaveLength(400)
+    expect(entries[0]).not.toHaveProperty('text_chars')
+    expect(entries[0]).not.toHaveProperty('count')
+  })
+
+  it('never ends a cut on half a surrogate pair', () => {
+    const text = 'a'.repeat(399) + '\u{1F600}' + 'tail'
+    const { entries } = compactForResult([err(text, 1)], { limit: 5, maxChars: 400 })
+
+    expect(entries[0].text).toBe('a'.repeat(399))
+    expect(entries[0].text_chars).toBe(text.length)
+  })
+
+  it('collapses repeats of one message into a single entry with a count', () => {
+    const { entries, total } = compactForResult(
+      [err('boom', 1), err('other', 2), err('boom', 3), err('boom', 4)],
+      { limit: 5, maxChars: 400 },
+    )
+
+    expect(entries.map((e) => [e.text, e.count])).toEqual([
+      ['other', undefined],
+      ['boom', 3],
+    ])
+    // The collapsed entry carries its LATEST occurrence, so it sorts and
+    // reads as the most recent thing that happened.
+    expect(entries[1].ts).toBe(4)
+    expect(total).toBe(2)
+  })
+
+  it('compares the WHOLE text, so two long messages that differ after the cut stay two', () => {
+    const head = 'h'.repeat(500)
+    const { entries } = compactForResult([err(head + 'A', 1), err(head + 'B', 2)], {
+      limit: 5,
+      maxChars: 400,
+    })
+
+    expect(entries).toHaveLength(2)
+  })
+
+  it('keeps the same text apart when it came from a different frame or level', () => {
+    const { entries } = compactForResult(
+      [
+        err('boom', 1),
+        err('boom', 2, { frame: 'https://pay.example' }),
+        { level: 'exception' as const, text: 'boom', ts: 3 },
+      ],
+      { limit: 5, maxChars: 400 },
+    )
+
+    expect(entries).toHaveLength(3)
+  })
+
+  it('shows the newest distinct messages and counts the ones it left out', () => {
+    const many = Array.from({ length: 8 }, (_, i) => err(`e${i}`, i))
+    const { entries, total } = compactForResult(many, { limit: 5, maxChars: 400 })
+
+    expect(entries.map((e) => e.text)).toEqual(['e3', 'e4', 'e5', 'e6', 'e7'])
+    expect(total).toBe(8)
+  })
+
+  it('does not change the buffered entries it was given', () => {
+    push(TAB, err('E'.repeat(900), 1))
+    compactForResult(read(TAB, {}), { limit: 5, maxChars: 400 })
+
+    expect(read(TAB, {})[0].text).toHaveLength(900)
+    expect(read(TAB, {})[0]).not.toHaveProperty('text_chars')
   })
 })
