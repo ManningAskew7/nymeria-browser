@@ -1028,9 +1028,9 @@ verifying with `diff -q`.
 
 `chrome-tools-reference.md` beside this file is the VERBATIM 19-tool kit
 surface (args schema + model-facing docstring per tool), generated from the
-live code at backend commit `0f1fd113` / extension `5b48539` (v0.28.0,
-2026-08-30; `chrome_target` and `chrome_browsers` joined in the backend's
-single-browser-routing pass, extension unchanged).
+live code at backend commit `4c6864b9` / extension `2374a52` (v0.35.0,
+2026-12-14; the fixed pause, same-tab ordering and the state-marker,
+console-digest and same-document navigate passes are all in it).
 It is a convenience snapshot and can lag `chrome_browser.py`; the code is
 the truth. Regenerate after any tool change (from this repo root):
 
