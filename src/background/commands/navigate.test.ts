@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { raceStandingDialog, standingDialog } from '../dialogs'
 import { clearTabNav, installNavWatch, resetForTests as resetNavWatch } from '../navWatch'
 import { installStatusWatch, resetForTests as resetStatusWatch } from '../statusWatch'
+import { __test as downloadsTest, resetForTests as resetDownloads } from '../downloads'
 import { settle } from '../settle'
 import { execNavigate } from './navigate'
 
@@ -91,6 +92,7 @@ beforeEach(() => {
   vi.restoreAllMocks()
   resetNavWatch()
   resetStatusWatch()
+  resetDownloads()
   // Restored to no-op above; the default must be "no dialog ever opens",
   // i.e. the raced work simply resolves.
   // Reset, not just re-implemented: a queued `mockImplementationOnce` a test
@@ -544,6 +546,111 @@ describe('the tab never leaves (no dialog)', () => {
     expect(error, 'the download candidate is the useful hint').toMatch(/download/)
     expect((result.data as { url?: string }).url).toBe(START)
   })
+
+  it('a URL that downloads is the request done, not a failed navigation (#627)', async () => {
+    // Chrome aborts a navigation it turns into a download. Reported as a
+    // failure, the caller navigates again and downloads the file twice.
+    vi.useFakeTimers()
+    const nav = wireNav()
+    installTabsMock({
+      landsOn: START,
+      onUpdate: () => {
+        nav.beforeNavigate({ tabId: TAB, url: TARGET, frameId: 0 })
+        nav.errorOccurred({ tabId: TAB, url: TARGET, frameId: 0, error: 'net::ERR_ABORTED' })
+        downloadsTest.begin(TAB, { guid: 'g1', url: TARGET, suggestedFilename: 'report.pdf' }, undefined)
+      },
+    })
+
+    const pending = execNavigate({ tab_id: TAB, url: TARGET })
+    await vi.advanceTimersByTimeAsync(2_100)
+    const result = await pending
+
+    expect(result.ok).toBe(true)
+    const data = result.data as Record<string, unknown>
+    expect(data.downloads).toEqual([
+      { url: TARGET, suggested_filename: 'report.pdf', state: 'in_progress' },
+    ])
+    expect(data.navigated, 'the tab did not move, and the payload says so').toBe(false)
+    expect(data.url).toBe(START)
+    expect(data.requested_url).toBe(TARGET)
+    expect('complete' in data, 'no page load is claimed').toBe(false)
+  })
+
+  it('a download from before this navigation does not excuse its abort (#627)', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(100_000)
+    downloadsTest.begin(TAB, { guid: 'old', url: TARGET, suggestedFilename: 'old.pdf' }, undefined)
+    vi.setSystemTime(105_000)
+    const nav = wireNav()
+    installTabsMock({
+      landsOn: START,
+      onUpdate: () => {
+        nav.beforeNavigate({ tabId: TAB, url: TARGET, frameId: 0 })
+        nav.errorOccurred({ tabId: TAB, url: TARGET, frameId: 0, error: 'net::ERR_ABORTED' })
+      },
+    })
+
+    const pending = execNavigate({ tab_id: TAB, url: TARGET })
+    await vi.advanceTimersByTimeAsync(2_100)
+    const result = await pending
+
+    expect(result.ok).toBe(false)
+    expect('downloads' in (result.data as Record<string, unknown>)).toBe(false)
+  })
+
+  it('an abort after a 2xx is named as the likely download it is, and warns off a retry (#627)', async () => {
+    // No debugger session, so no download event: the status recorder is the
+    // only witness. It cannot confirm a download, so this stays a failure,
+    // but the copy must not send the caller round again.
+    vi.useFakeTimers()
+    const nav = wireNav()
+    const status = wireStatus()
+    installTabsMock({
+      landsOn: START,
+      onUpdate: () => {
+        nav.beforeNavigate({ tabId: TAB, url: TARGET, frameId: 0 })
+        status({ tabId: TAB, url: TARGET, statusCode: 200, type: 'main_frame' })
+        nav.errorOccurred({ tabId: TAB, url: TARGET, frameId: 0, error: 'net::ERR_ABORTED' })
+      },
+    })
+
+    const pending = execNavigate({ tab_id: TAB, url: TARGET })
+    await vi.advanceTimersByTimeAsync(2_100)
+    const result = await pending
+
+    expect(result.ok).toBe(false)
+    const error = String(result.error)
+    expect(error).toMatch(/after the server answered 200/)
+    expect(error).toMatch(/do not navigate again/)
+    expect(error).toMatch(/net::ERR_ABORTED/)
+    expect((result.data as { http_status?: number }).http_status).toBe(200)
+  })
+
+  it.each([204, 205, 404])(
+    'an abort after a %i keeps the generic copy: that answer is not a download (#627)',
+    async (code) => {
+      vi.useFakeTimers()
+      const nav = wireNav()
+      const status = wireStatus()
+      installTabsMock({
+        landsOn: START,
+        onUpdate: () => {
+          nav.beforeNavigate({ tabId: TAB, url: TARGET, frameId: 0 })
+          status({ tabId: TAB, url: TARGET, statusCode: code, type: 'main_frame' })
+          nav.errorOccurred({ tabId: TAB, url: TARGET, frameId: 0, error: 'net::ERR_ABORTED' })
+        },
+      })
+
+      const pending = execNavigate({ tab_id: TAB, url: TARGET })
+      await vi.advanceTimersByTimeAsync(2_100)
+      const result = await pending
+
+      expect(result.ok).toBe(false)
+      expect(String(result.error)).not.toMatch(/do not navigate again/)
+      expect(String(result.error)).toMatch(/started but never arrived/)
+      expect((result.data as { http_status?: number }).http_status).toBe(code)
+    },
+  )
 
   it('a cancelled login challenge is named as one, with the fresh-tab warning (#166)', async () => {
     // Measured 2026-08-15: a driven navigate onto a Basic-auth 401 dies as

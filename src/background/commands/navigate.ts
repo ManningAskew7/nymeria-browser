@@ -14,6 +14,7 @@ import {
   waitForNavSignal,
 } from '../navWatch'
 import { clear as clearRefs } from '../snapshotRefs'
+import { downloadsSince, MAX_DOWNLOADS_IN_RESULT } from '../downloads'
 import { statusPayload } from '../statusWatch'
 import { DEFAULT_QUIET_MS, TAB_LOAD_WAIT_MS, settle, waitForTabComplete } from '../settle'
 
@@ -154,6 +155,7 @@ function abortedError(
   stayedOn: string | undefined,
   requested: string,
   reason: string | null,
+  httpStatus?: number,
 ): string {
   // The auth class gets its own copy (#166, measured 2026-08-15): the site
   // demanded an HTTP login and Chrome cancelled the prompt instead of
@@ -174,6 +176,28 @@ function abortedError(
     )
   }
   const named = reason ? ` (Chrome reported ${reason})` : ''
+  // A 2xx and then an abort is how a download reads from here (#627): the
+  // server answered, and Chrome handed the response to the download instead
+  // of loading it. Without a debugger session there is no download event to
+  // confirm it, so this stays a failure, but the copy must stop an agent
+  // from navigating again to "retry", which downloads the file twice. 204
+  // and 205 are the 2xx answers that end a navigation with no download.
+  const answered2xx =
+    typeof httpStatus === 'number' &&
+    httpStatus >= 200 &&
+    httpStatus < 300 &&
+    httpStatus !== 204 &&
+    httpStatus !== 205
+  if (answered2xx) {
+    return (
+      `the navigation to ${requested} started but never arrived${named}, after the ` +
+      `server answered ${httpStatus}. That is what a download looks like: the file is ` +
+      'most likely saving to the Downloads folder of the machine the browser runs on, ' +
+      'so do not navigate again to retry (that downloads it a second time). The site ' +
+      'or an extension canceling the load is the other cause. The tab is still on ' +
+      `${stayedOn ?? 'its previous page'}.`
+    )
+  }
   return (
     `the navigation to ${requested} started but never arrived${named}. ` +
     'This happens when the URL triggered a download, the site or an ' +
@@ -243,8 +267,9 @@ export async function execNavigate(args: unknown): Promise<CommandResult> {
           // webRequest grant lets it be seen. An error page commits like any
           // other, so without this a 404/500/401 reads as a clean success;
           // absent means UNKNOWN (no grant, or no matching record), never OK.
-          // Only the committed branch may claim one: a same-document move has
-          // no request, and the failure branches never arrived.
+          // A same-document move has no request, so it claims none; an
+          // aborted navigation reports the status of the answer it got
+          // before Chrome dropped it (the download case, #627).
           ...statusPayload(a.tab_id, t0, [nav.url, (finalTab ?? tab)?.url]),
         },
       }
@@ -332,13 +357,43 @@ export async function execNavigate(args: unknown): Promise<CommandResult> {
           requested_url: a.url,
         },
       }
-    case 'aborted':
+    case 'aborted': {
+      // The URL was a file, not a page (#627): Chrome aborts the navigation
+      // and downloads instead, and the debugger's download event says so
+      // when a session is attached. That is the request DONE, not failed:
+      // reported as a failure, an agent navigates again and downloads the
+      // file twice. `navigated: false` keeps the other half honest, since
+      // the tab is still where it was. The abort signal already waited
+      // ERROR_SETTLE_MS, far longer than the event takes to arrive.
+      const downloads = downloadsSince(a.tab_id, t0)
+      if (downloads.length) {
+        return {
+          ok: true,
+          status: 'success',
+          data: {
+            tab_id: a.tab_id,
+            url: (finalTab ?? tab)?.url,
+            title: (finalTab ?? tab)?.title,
+            requested_url: a.url,
+            navigated: false,
+            downloads: downloads.slice(-MAX_DOWNLOADS_IN_RESULT),
+          },
+        }
+      }
+      const status = statusPayload(a.tab_id, t0, [a.url])
+      const httpStatus = typeof status.http_status === 'number' ? status.http_status : undefined
       return {
         ok: false,
         status: 'error',
-        error: abortedError((finalTab ?? tab)?.url, a.url, nav.error),
-        data: { tab_id: a.tab_id, url: (finalTab ?? tab)?.url, requested_url: a.url },
+        error: abortedError((finalTab ?? tab)?.url, a.url, nav.error, httpStatus),
+        data: {
+          tab_id: a.tab_id,
+          url: (finalTab ?? tab)?.url,
+          requested_url: a.url,
+          ...status,
+        },
       }
+    }
     case 'never-started':
       return {
         ok: false,

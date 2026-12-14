@@ -9,6 +9,7 @@ import {
 import { installCdpConsoleCapture, resetForTests as resetConsole } from '../consoleBuffer'
 import { installCdpNetworkCapture, resetForTests as resetNetwork } from '../networkBuffer'
 import { resetDialogsForTests } from '../dialogs'
+import { __test as downloadsTest, installDownloadWatch, resetForTests as resetDownloads } from '../downloads'
 import {
   recordProvenDelivery,
   recordSwallowedInput,
@@ -65,6 +66,7 @@ beforeEach(() => {
   resetDebugger()
   resetConsole()
   resetNetwork()
+  resetDownloads()
   resetDialogsForTests()
   resetDelivery()
   resetNav()
@@ -110,6 +112,46 @@ describe('execHealth', () => {
     } finally {
       chrome.runtime.getManifest = saved
     }
+  })
+
+  it('lists the downloads the tab started, with ages, and says nothing when there were none (#627)', async () => {
+    expect('downloads' in payload(await execHealth({ tab_id: TAB }))).toBe(false)
+
+    downloadsTest.begin(TAB, { guid: 'g1', url: 'https://nas.example/export', suggestedFilename: 'export.csv' }, undefined)
+    downloadsTest.progress(TAB, { guid: 'g1', state: 'completed', receivedBytes: 23, totalBytes: 23 })
+    const result = await execHealth({ tab_id: TAB })
+
+    const downloads = payload(result).downloads as Array<Record<string, unknown>>
+    expect(downloads).toHaveLength(1)
+    expect(downloads[0]).toMatchObject({
+      url: 'https://nas.example/export',
+      suggested_filename: 'export.csv',
+      state: 'completed',
+      received_bytes: 23,
+    })
+    expect(typeof downloads[0].age_ms).toBe('number')
+    expect(typeof downloads[0].updated_age_ms).toBe('number')
+    // Local read: reporting a download must not attach the tab.
+    expect(payload(result).attached).toBe(false)
+  })
+
+  it('shows a download still running when its session ended as unknown, not in progress (#627)', async () => {
+    installCdpEventRouter()
+    installDownloadWatch()
+    await attach()
+    downloadsTest.begin(TAB, { guid: 'g1', url: 'https://nas.example/big', suggestedFilename: 'big.iso' }, undefined)
+    detachTab()
+
+    const downloads = payload(await execHealth({ tab_id: TAB })).downloads as Array<{ state: string }>
+    expect(downloads[0].state).toBe('unknown')
+  })
+
+  it('lists at most five downloads, the newest (#627)', async () => {
+    for (let i = 0; i < 8; i++) {
+      downloadsTest.begin(TAB, { guid: `g${i}`, url: `https://nas.example/f${i}`, suggestedFilename: `f${i}` }, undefined)
+    }
+    const downloads = payload(await execHealth({ tab_id: TAB })).downloads as Array<{ url: string }>
+    expect(downloads.map((d) => d.url)).toEqual([3, 4, 5, 6, 7].map((i) => `https://nas.example/f${i}`))
   })
 
   it('reports a never-driven tab honestly, and does NOT attach it', async () => {
@@ -420,5 +462,42 @@ describe('execHealth', () => {
     const pending = data.navigation_pending as Record<string, unknown>
     expect(pending.url).toBe('https://example.com/slow')
     expect(typeof pending.age_ms).toBe('number')
+  })
+
+  describe('a navigation that died (#627)', () => {
+    function abortNavigation(): void {
+      installNavWatch()
+      const fn = chrome.webNavigation!.onErrorOccurred.addListener as unknown as ReturnType<typeof vi.fn>
+      const listener = fn.mock.calls.at(-1)?.[0] as (details: unknown) => void
+      listener({ tabId: TAB, frameId: 0, url: 'https://nas.example/export', error: 'net::ERR_ABORTED' })
+    }
+
+    it('says the abort was a download when one began with it', async () => {
+      // Chrome aborts a navigation it turns into a download, and the abort
+      // stayed in the health read looking like a failure.
+      abortNavigation()
+      downloadsTest.begin(TAB, { guid: 'g1', url: 'https://nas.example/export', suggestedFilename: 'e.csv' }, undefined)
+
+      const error = payload(await execHealth({ tab_id: TAB })).navigation_error as Record<string, unknown>
+
+      expect(error.error).toBe('net::ERR_ABORTED')
+      expect(error.became_download).toBe(true)
+    })
+
+    it('makes no such claim for an abort with no download, or one long before it', async () => {
+      abortNavigation()
+      let error = payload(await execHealth({ tab_id: TAB })).navigation_error as Record<string, unknown>
+      expect('became_download' in error).toBe(false)
+
+      vi.useFakeTimers()
+      try {
+        vi.setSystemTime(Date.now() + 5_000)
+        downloadsTest.begin(TAB, { guid: 'late', url: 'https://nas.example/other', suggestedFilename: 'o.csv' }, undefined)
+        error = payload(await execHealth({ tab_id: TAB })).navigation_error as Record<string, unknown>
+        expect('became_download' in error).toBe(false)
+      } finally {
+        vi.useRealTimers()
+      }
+    })
   })
 })

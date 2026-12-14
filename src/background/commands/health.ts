@@ -49,6 +49,7 @@ import {
   standingDialog,
   standingDialogPayload,
 } from '../dialogs'
+import { downloadBeganNear, recentDownloads } from '../downloads'
 import { readDriveStamp, WORKER_STARTED_AT } from '../driveStamp'
 import { commitSeq, navigationState } from '../navWatch'
 import { count as networkCount } from '../networkBuffer'
@@ -60,6 +61,9 @@ import { describe as describeTab } from './tabs'
 interface HealthArgs {
   tab_id: number
 }
+
+/** How many recent downloads a health read lists. */
+const HEALTH_DOWNLOADS = 5
 
 function age(now: number, at: number): number {
   return Math.max(0, now - at)
@@ -99,6 +103,7 @@ export async function execHealth(args: unknown): Promise<CommandResult> {
   const dialog = standingDialog(tabId)
   const resolved = dialog ? null : lastResolvedDialog(tabId)
   const chooser = recentChooser(tabId)
+  const downloads = recentDownloads(tabId, HEALTH_DOWNLOADS)
   const nav = navigationState(tabId)
   const status = lastStatus(tabId)
   const gapMs = captureGapMs(tabId)
@@ -138,10 +143,23 @@ export async function execHealth(args: unknown): Promise<CommandResult> {
             },
           }
         : {}),
+      // Downloads this worker saw start on the tab (#627), newest last:
+      // the way back to one whose act had already answered, and to whether
+      // a long one finished. Read from memory, so no attach.
+      ...(downloads.length ? { downloads } : {}),
       ...(chooser ? { file_chooser_intercepted: { mode: chooser.mode, age_ms: age(now, chooser.at) } } : {}),
       ...(nav.pending ? { navigation_pending: { url: nav.pending.url, age_ms: age(now, nav.pending.at) } } : {}),
       ...(nav.lastError
-        ? { navigation_error: { error: nav.lastError.error, age_ms: age(now, nav.lastError.at) } }
+        ? {
+            navigation_error: {
+              error: nav.lastError.error,
+              age_ms: age(now, nav.lastError.at),
+              // Chrome aborts a navigation it turns into a download (#627):
+              // without this the abort stood here reading as a failure,
+              // long after the file had saved (QA operator, round 13).
+              ...(downloadBeganNear(tabId, nav.lastError.at) ? { became_download: true } : {}),
+            },
+          }
         : {}),
       ...(status
         ? {

@@ -39,6 +39,14 @@ export interface NetworkEntry {
    * for the top document, so root entries keep their pre-#177 shape.
    */
   frame?: string
+  /**
+   * The request became a file download (#627): Chrome cancels a navigation
+   * it turns into a download, so the entry carries `error: "canceled"`
+   * after a 2xx and would otherwise read as a failed page load. Set by
+   * `markDownload` when the download event names this URL. Such an entry is
+   * never a failure, here or for any reader.
+   */
+  download?: true
 }
 
 const MAX_PER_TAB = 200
@@ -79,6 +87,69 @@ export function count(tabId: number): number {
   return buffers.get(tabId)?.length ?? 0
 }
 
+/**
+ * A request that failed outright or came back with an error status. An
+ * entry marked as a download is neither, whatever its `error` says: the
+ * cancel is how Chrome hands the response over to the download.
+ */
+function isFailure(e: NetworkEntry): boolean {
+  if (e.download) return false
+  return Boolean(e.error) || (typeof e.status === 'number' && e.status >= 400)
+}
+
+function isDocument(e: NetworkEntry): boolean {
+  return e.resource_type === 'Document'
+}
+
+/**
+ * Mark the request that became a download (#627), so nothing reports it as
+ * failed. The download event carries no request id an extension can join on,
+ * so the join is the URL: the newest Document request for it. Measured on
+ * Chrome 153: the event's URL KEEPS a `#fragment` that a request URL never
+ * has (so it is cut before comparing), and after a redirect it is the FINAL
+ * URL, which is the hop Chrome cancels. A download that needed no navigation
+ * (a `download` attribute, a blob) has no request here, which is a no-op.
+ *
+ * Only a request that Chrome canceled, or one still in flight (the two
+ * events can arrive in either order), is the download's. A page's own
+ * finished load of the same URL is not, nor is a load that failed for
+ * another reason, nor one that came back with an error status: those stay
+ * what they are even if something later downloads the same address.
+ */
+export function markDownload(tabId: number, url: string): void {
+  const bare = url.split('#', 1)[0]
+  const buf = buffers.get(tabId) ?? []
+  const inFlight = new Set(pending.get(tabId)?.values() ?? [])
+  for (let i = buf.length - 1; i >= 0; i--) {
+    const e = buf[i]
+    if (e.url !== bare || !isDocument(e)) continue
+    if (typeof e.status === 'number' && e.status >= 400) return
+    if (e.error ? e.error !== 'canceled' : !inFlight.has(e)) return
+    e.download = true
+    return
+  }
+}
+
+/**
+ * Is there, since `since`, a request shaped like a download that no
+ * download has claimed: a Document that got a 2xx and was then canceled?
+ * That is what a navigation download looks like in the instant between its
+ * `loadingFailed` and its download event (#627), and the only case worth a
+ * short wait before the entry is read as a failure.
+ */
+export function downloadShapedSince(tabId: number, since: number): boolean {
+  return (buffers.get(tabId) ?? []).some(
+    (e) =>
+      e.ts >= since &&
+      !e.download &&
+      isDocument(e) &&
+      e.error === 'canceled' &&
+      typeof e.status === 'number' &&
+      e.status >= 200 &&
+      e.status < 300,
+  )
+}
+
 export interface ReadOptions {
   url_pattern?: string
   only_failures?: boolean
@@ -94,9 +165,7 @@ export function read(tabId: number, opts: ReadOptions = {}): NetworkEntry[] {
     const needle = opts.url_pattern
     out = out.filter((e) => e.url.includes(needle))
   }
-  if (opts.only_failures) {
-    out = out.filter((e) => Boolean(e.error) || (typeof e.status === 'number' && e.status >= 400))
-  }
+  if (opts.only_failures) out = out.filter(isFailure)
   // `limit: 0` means ZERO. It used to fall through a `> 0` guard and return
   // the WHOLE buffer, so the one spelling that unambiguously asks for nothing
   // returned the most this can give (up to MAX_PER_TAB). Unlimited is spelled

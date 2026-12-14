@@ -17,6 +17,7 @@ import { clear as clearConsole, installCdpConsoleCapture } from './consoleBuffer
 import { clearTabNav, installNavWatch } from './navWatch'
 import { clearTabStatus, installStatusWatch } from './statusWatch'
 import { clear as clearNetwork, installCdpNetworkCapture } from './networkBuffer'
+import { clearTabDownloads, installDownloadWatch } from './downloads'
 import {
   getSnapshot,
   loadFromStorage,
@@ -42,6 +43,7 @@ setDispatchHooks({
 // or the post-action verification has nothing to report.
 installCdpConsoleCapture()
 installCdpNetworkCapture()
+installDownloadWatch()
 // Dialog ownership (#169): Page is enabled on every attach, and this module
 // answers what that ownership obliges us to answer. Installed here at the
 // worker top level like the console and network captures.
@@ -84,6 +86,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   // keep it so numbering stays monotonic.
   dropTabRefs(tabId)
   clearNetwork(tabId)
+  clearTabDownloads(tabId)
   // Same reason as the refs above: tab ids come back around, and a new tab
   // must not inherit "capture has run here" from the one that closed.
   forgetDebuggerTab(tabId)

@@ -562,6 +562,65 @@ rosters and refusals can tell the two kinds apart. Consequences:
   clickable" note. Keep that count structured; the backend must never
   derive it from tree text, which is page content and could forge a
   ref-shaped line into the region outside the fence.
+- A DOWNLOAD is reported as one (#627, v0.38.0; `downloads.ts`). Before it
+  the only trace of a download in an act result was the Document request
+  Chrome CANCELS to make one, a same-origin `canceled` entry at the top of
+  `failed_requests`, so a careful agent retried (a second download) or
+  reported the export failed; an `<a download>` or a blob left no trace at
+  all. Now `Page.downloadWillBegin` / `Page.downloadProgress` feed a
+  per-tab store, results carry `downloads` (ahead of `console_errors`: it
+  is a verdict, and it rides every `localDiagnostics` exit), and
+  `markDownload` flags the buffer entry so NO reader counts it as a failure.
+  Measured 2026-12-14 on Chrome 153, and each one shaped the code:
+  - Both events are deprecated in favour of the `Browser` domain, which
+    `chrome.debugger` cannot reach. They are the only download signal
+    without the `downloads` permission. If a release drops them, results
+    lose `downloads` and the canceled request shows again: degraded, never
+    wrong. Verify with `downloads.test.ts` shapes against a live capture
+    before trusting a Chrome bump.
+  - The download event lands ~8 ms AFTER the request's `loadingFailed`,
+    and the nav-commit wait can end between them, so `buildVerification`
+    calls `awaitDownloadEvent` (bounded, budget-clamped, and free unless a
+    Document got a 2xx and was then canceled with no download claiming it).
+  - A download started inside a CROSS-ORIGIN frame reports on that frame's
+    session only, which is why `FRAME_CAPTURE_DOMAINS` now has `Page`.
+    Measured with it on and off: dialog events do NOT move (a frame's
+    `alert` still opens on the root session), so dialog ownership is
+    untouched. File-chooser interception is still root-only, so a file
+    input inside a cross-origin frame is not intercepted (main-repo #711).
+  - The mark is by URL (the event carries no request id an extension can
+    join on): the newest Document request for it that Chrome CANCELED or
+    that is still in flight (the two events arrive in either order), never
+    one with an error status, a failure of its own, or a finished load (a
+    page can download its own address). Measured: the event's URL KEEPS a
+    `#fragment` the request URL never has, so it is cut before comparing
+    (whole, the false failure stayed and the wait burned its 250 ms), and
+    after a redirect it is the FINAL URL, the hop Chrome cancels. POST
+    form downloads match too.
+  - A download is joined to a CALL by time only (`downloadsSince`), so a
+    slow export an earlier action started can ride a later result. The
+    backend words it "began while this call ran" for that reason.
+  - NOT seen: a `target="_blank"` link that downloads. Chrome opens and
+    closes a tab nobody attached; the opener's result shows neither a
+    download nor a failure (measured). Only the `downloads` permission
+    would see it (main-repo #713).
+  - Progress is only reported while the session that saw the start is
+    attached, so an in-progress record flips to `unknown` when it ends:
+    `onSessionEnd` for the tab, `Target.detachedFromTarget` for the one
+    cross-origin frame whose session reported it. `chrome_health` lists
+    the last five (memory only, no attach): the way back to a slow export
+    that began after its click returned. Its `navigation_error` carries
+    `became_download: true` when a download began within a second of the
+    abort, because Chrome aborts a navigation it turns into a download and
+    the bare `net::ERR_ABORTED` read as a failure (QA operator).
+  - URLs are cut at 500 characters with `url_chars` (a `data:` download can
+    be megabytes) and filenames at 200. The backend masks token parameters
+    in `downloads[].url` exactly as it does for `failed_requests`.
+  - `navigate` to a file URL returns `ok` with `navigated: false` and
+    `downloads` when a session was ALREADY attached (navigate itself never
+    attaches, so a first navigate on a fresh tab still fails; with the
+    page-status grant, a 2xx-then-abort gets copy that warns off the
+    retry). Attaching in navigate is main-repo #712.
 - `check`/`uncheck` judge a control by the state IT reports (#706,
   v0.37.0; `checkState` in act.ts): a native checkbox or radio by its own
   property (`nativeCheckState`: an `indeterminate` box reads `mixed`),
@@ -594,6 +653,35 @@ rosters and refusals can tell the two kinds apart. Consequences:
   - A custom control's state is whatever its handler writes, possibly a
     tick later: `checkStateAfterInput` polls briefly (400 ms, inside the
     budget) before concluding. A native read never waits.
+  - They arm their OWN delivery probe (#710, v0.38.0), not one from
+    `PROBE_EVENTS`: the route (a click, a Space, or nothing) is only known
+    after the state read and the hit test, so the arm sits right before the
+    input (`CHECK_CLICK_PROBE` / `CHECK_KEY_PROBE`, the latter through
+    `keyboardToggle`'s `beforeKey`), and a call that sends nothing arms
+    nothing. They were left out on the grounds that they verify themselves
+    by re-reading the control; that read says whether the state MOVED, not
+    why it did not. Now a custom control whose click never arrived fails as
+    undelivered input (tab recovery) instead of `state_unchanged` (try
+    another gesture), and so does a keyboard-route Space that never arrived
+    (returned from inside the case, with `keyboard_tried` and no taught
+    point). A NATIVE input forced after its click did nothing stays a
+    success but now carries `input_delivered`, and `synthetic_reason` reads
+    "the real click never reached the page" when it is "no" (the swallowed
+    stamp is recorded too). `judgeDelivery` is the one place a reading
+    becomes verdict, fields and stamps, for every verb. Two rules in it are
+    check-only: a control that READ the wanted state after our input
+    downgrades a zero count to `unknown` (the read-back is the stronger
+    evidence; a probe that missed must never fail a working check), and an
+    invisible target does not excuse a dropped SPACE (a key goes to the
+    focused element wherever it is drawn, and the styled checkbox this
+    route serves is usually opacity 0). A third, a review catch: a Space
+    that `strayed` (focus had left the control) is never a conclusive
+    "no", because a key goes where focus is and focus may be inside a
+    frame this probe does not watch; judged conclusive, a widget grabbing
+    focus stamped a healthy tab as swallowing input. The undelivered exit
+    also deletes `state_unchanged` (which means the input DID go in), and
+    a native input with no position to click says so in `synthetic_reason`
+    instead of claiming a click that was never sent.
 - A check/uncheck a click cannot reach goes in by KEYBOARD (#621 v0.36.0
   for a COVERED control, #707 v0.37.0 for one with `pointer-events: none`;
   `keyboardToggle` in act.ts): the hit test accepts self, descendant or

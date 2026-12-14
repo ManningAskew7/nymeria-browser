@@ -22,6 +22,8 @@ import {
   recordProvenDelivery,
   recordSwallowedInput,
   type DeliveryOutcome,
+  type DeliveryProbe,
+  type DeliveryReading,
 } from '../delivery'
 import {
   budgetLabel,
@@ -73,6 +75,12 @@ import {
   withProbeWorld,
 } from '../worlds'
 import { failuresSince as networkFailuresSince } from '../networkBuffer'
+import {
+  awaitDownloadEvent,
+  DOWNLOAD_EVENT_WAIT_MS,
+  downloadsSince,
+  MAX_DOWNLOADS_IN_RESULT,
+} from '../downloads'
 import {
   fingerprintNameKey,
   normalizeAxName,
@@ -261,10 +269,18 @@ const ACTIVATES_TARGET: ReadonlySet<ActionName> = new Set<ActionName>([
  * causes the gate story never covered (a dead frame document, a swallowed
  * commit), and an in-frame fill gets a real verdict instead of none.
  * `select` / `upload` / `scroll_to` run in-page through
- * `Runtime.callFunctionOn` and never touch the gate. `check` and `uncheck` do
- * dispatch a real click first, but they already verify their own outcome by
- * re-reading the control, which is the precedent this whole mechanism
- * generalises.
+ * `Runtime.callFunctionOn` and never touch the gate.
+ *
+ * `check` and `uncheck` are probed too (#710), but not from this table:
+ * they decide their route (a click, a Space, or nothing at all) only after
+ * reading the control, so they arm their own probe at the moment input goes
+ * in, with `CHECK_CLICK_PROBE` or `CHECK_KEY_PROBE`. They used to be left
+ * out on the grounds that they verify their own outcome by re-reading the
+ * control. That read-back says whether the state MOVED, not why it did not:
+ * a click the tab discarded and a control that ignored a click both read
+ * "unchanged", one needs the tab recovered and the other a different
+ * gesture, and a native input was then set directly and reported as a
+ * success with the dropped input nowhere in the payload.
  *
  * `mousedown` stays the delivery anchor for the click family: it is the one
  * event every button variant produces. The composed event (`click`,
@@ -290,6 +306,11 @@ const PROBE_EVENTS: Partial<Record<ActionName, readonly string[]>> = {
   type: ['keydown'],
   fill: ['input'],
 }
+
+/** What a check/uncheck probes for on its click route (#710): a click's set. */
+const CHECK_CLICK_PROBE: readonly string[] = ['mousedown', 'mouseup', 'click']
+/** And on its keyboard route, where the input is one Space. */
+const CHECK_KEY_PROBE: readonly string[] = ['keydown']
 
 /** How long the post-dispatch probe peek may hold the act (see its call
  * site): long enough for the ordinary one-evaluate round trip, far short of
@@ -685,7 +706,13 @@ function localDiagnostics(
     { limit: MAX_CONSOLE_IN_RESULT, maxChars: MAX_CONSOLE_TEXT_CHARS },
   )
   const { entries, keptTotal, omitted } = classifiedFailures(tabId, startedAt, pageUrl)
+  // What the action STARTED goes first (#627): a download is a verdict on
+  // the click, not a diagnostic, and the request Chrome canceled to make it
+  // is already out of the failure list below (`markDownload`).
+  const downloads = downloadsSince(tabId, startedAt)
   return {
+    ...(downloads.length ? { downloads: downloads.slice(-MAX_DOWNLOADS_IN_RESULT) } : {}),
+    ...(downloads.length > MAX_DOWNLOADS_IN_RESULT ? { downloads_total: downloads.length } : {}),
     ...(errors.length ? { console_errors: errors } : {}),
     // Distinct messages, emitted only when the cap cut some (the same rule
     // as `failed_requests_total` below).
@@ -1474,6 +1501,9 @@ async function keyboardToggle(
   objectId: string,
   want: boolean,
   deadline: number | null,
+  /** Run just before the key goes in, and only if one does (#710: the
+   *  delivery probe arms here, so a route that sends nothing arms none). */
+  beforeKey?: () => Promise<void>,
 ): Promise<KeyboardToggle> {
   const sessionFailure = (e: unknown) => e instanceof CdpCallTimeout || e instanceof TabUnusable
   if (budgetSpent(deadline)) return 'budget'
@@ -1499,6 +1529,7 @@ async function keyboardToggle(
   if (budgetSpent(deadline)) return 'budget'
   // No modifiers, whatever the act carried: a chord presses the key without
   // entering its character, and it is the character that toggles.
+  await beforeKey?.()
   await dispatchKey(session, 'Space')
   // Deadlined like the click path's read-back, and for its reason: a key
   // that raises a dialog suspends the renderer this read would queue behind.
@@ -3211,6 +3242,18 @@ async function buildVerification(v: VerificationInput): Promise<Record<string, u
   // window were issued by the urlBefore document, so when the action
   // navigated, judging them against urlAfter would misclassify the very POST
   // whose failure explains the move (review round).
+  //
+  // A navigation that became a download reports its canceled request a few
+  // milliseconds BEFORE its download event (#627, measured), and the commit
+  // wait above can end between the two, so that one shape gets a short
+  // bounded wait for the event (`awaitDownloadEvent` says who else pays).
+  await awaitDownloadEvent(
+    v.tabId,
+    v.startedAt,
+    v.budgetDeadline === null
+      ? DOWNLOAD_EVENT_WAIT_MS
+      : Math.max(0, Math.min(DOWNLOAD_EVENT_WAIT_MS, v.budgetDeadline - Date.now())),
+  )
   const diagnostics = localDiagnostics(v.tabId, v.startedAt, v.urlBefore ?? urlAfter)
   return {
     action: v.action,
@@ -4130,7 +4173,125 @@ export async function execAct(args: unknown, ctx?: ExecContext): Promise<Command
   // it made every in-frame verdict a permanent "unknown": the exact blind
   // spot the measured silent no-op hid behind.
   const probeTarget: Cdp = objectId ? elementSession : keyboardSession ?? tabId
-  const probe = probeTypes ? await armDelivery(probeTarget, probeTypes) : null
+  // `let`: check/uncheck arm theirs inside their case, once the route is
+  // known (#710).
+  let probe: DeliveryProbe | null = probeTypes
+    ? await armDelivery(probeTarget, probeTypes)
+    : null
+  let delivered: DeliveryOutcome | null = null
+  // check/uncheck only (#710). `checkInputSent`: trusted input went in on
+  // this call, even if the result ends as `input: "synthetic"` (a native
+  // input forced after its click did nothing). `checkStateConfirmed`: the
+  // control read the wanted state after that input, which outranks a probe
+  // that counted nothing. `checkViaKeyboard`: the input was a Space on the
+  // focused control, where an invisible target explains nothing.
+  let checkInputSent = false
+  let checkStateConfirmed = false
+  let checkViaKeyboard = false
+  // The Space went in and focus was no longer on the control afterwards.
+  let checkKeyStrayed = false
+  /**
+   * Turn a probe reading into the verdict, the payload fields and the
+   * evidence stamps. Returns the outcome rather than assigning it, so the
+   * callers' own control flow sees the assignment.
+   */
+  const judgeDelivery = async (reading: DeliveryReading): Promise<DeliveryOutcome> => {
+    let outcome = reading.outcome
+    let unknownReason = reading.reason
+    // The probe watches ONE document (the one it was armed in). A zero
+    // count with a nested browsing context below the target could mean the
+    // event landed there instead, so it is downgraded unless the absence
+    // is conclusive; the reason is NAMED rather than left as a bare
+    // "unknown" (2026-08-15 QA-operator rider).
+    if (outcome === 'no') {
+      const conclusive = await absenceIsConclusive(
+        probeTarget,
+        objectId ? { session: elementSession, objectId } : null,
+      )
+      if (!conclusive) {
+        outcome = 'unknown'
+        unknownReason =
+          'the probe counted nothing, but a nested frame below the target ' +
+          'could have received it (the probe watches the target document only)'
+      } else if (checkKeyStrayed) {
+        // A key goes wherever FOCUS is, and focus had left the control: if
+        // it went into an embedded frame, the keydown fired in a document
+        // this probe does not watch. Zero here proves nothing about the
+        // tab, so no failure and no stamp (review catch: this route would
+        // otherwise call a healthy tab broken because a widget grabbed
+        // focus).
+        outcome = 'unknown'
+        unknownReason =
+          'focus left the control around the key, so it may have landed in another document'
+      } else if (checkStateConfirmed) {
+        // #710: the control reads the wanted state after our input. That
+        // read-back is the stronger evidence, so a zero count here is a
+        // probe that missed, never a failed check and never a stamp.
+        outcome = 'unknown'
+        unknownReason =
+          'the control changed state after the input, but the probe counted no event'
+      } else if (extra.target_invisible === true && !checkViaKeyboard) {
+        // #629: an invisible target that got no event explains itself (the
+        // input went where the page shows something else), so this is NOT
+        // an observation of the tab swallowing input. Stamping it made
+        // `chrome_health` call a healthy tab broken, the second of two
+        // wrong signals toward the same wrong recovery. Nothing is cleared
+        // either: this miss says nothing about the tab in either direction.
+        // Not for a keyboard toggle (#710): a Space goes to the FOCUSED
+        // element wherever it is drawn, so invisibility explains nothing.
+      } else if (!chooserInterceptedSince(tabId, startedAt)) {
+        // Observed swallowed: stamp the evidence the health read reports
+        // (#188). Only the CONCLUSIVE no, because an unknown must not
+        // masquerade as observed suppression, and NOT when a file chooser
+        // was intercepted: that check outranks `delivered` at the failure
+        // site below (interception proves the action ran in the page), so
+        // evidence stamped here would contradict the verdict the command
+        // itself returns. The cross-clear spends any standing positive
+        // stamp: the two stores tell ONE story, the last conclusive
+        // verdict, and a stale input_ok beside fresh swallow evidence
+        // would be the contradiction (#202; the mirror clear is in the
+        // yes branch below).
+        recordSwallowedInput(tabId, a.action)
+        clearProvenDelivery(tabId)
+      }
+    } else if (outcome === 'yes') {
+      // Proven delivered: whatever was swallowing input has stopped, and
+      // the positive stamp carries the SAME verdict this payload ships
+      // (#202 QA round: a counted-only gate left the navigating click,
+      // the field's design case, unstamped while input_delivered said
+      // yes beside it). `urlBefore`/`navSeqBefore` tie the proof to the
+      // PRE-navigation document; health judges identity from them.
+      clearSwallowedInput(tabId)
+      recordProvenDelivery(tabId, a.action, urlBefore, navSeqBefore)
+    }
+    extra.input_delivered = outcome
+    if (outcome === 'unknown' && unknownReason) {
+      extra.input_delivered_reason = unknownReason
+    }
+    // #176 diagnosis fields. The per-type counts split "press arrived,
+    // click never composed" from "click composed, default action gated";
+    // `default_prevented` names the one page-side gate we can see; the
+    // activation state is what navigation-class default actions key on,
+    // read from the probed frame itself.
+    if (reading.events && Object.keys(reading.events).length > 0) {
+      extra.input_events = reading.events
+    }
+    if (reading.clickDefaultPrevented !== undefined) {
+      extra.default_prevented = reading.clickDefaultPrevented
+    }
+    const clickFamily =
+      a.action === 'click' || a.action === 'double_click' || a.action === 'right_click'
+    if (reading.userActivation && clickFamily) {
+      extra.user_activation = {
+        active: reading.userActivation.active,
+        has_been_active: reading.userActivation.hasBeenActive,
+      }
+    }
+    if (reading.clickTarget && clickFamily) {
+      extra.click_target = reading.clickTarget
+    }
+    return outcome
+  }
 
   try {
     switch (a.action) {
@@ -4550,8 +4711,20 @@ export async function execAct(args: unknown, ctx?: ExecContext): Promise<Command
             // exist. A person tabs to it and presses Space; try that
             // before refusing. Never the force path: that one skips the
             // page's handlers, which is why these cases refuse.
-            const toggled = await keyboardToggle(elementSession, objectId, want, budgetDeadline)
+            const toggled = await keyboardToggle(
+              elementSession,
+              objectId,
+              want,
+              budgetDeadline,
+              async () => {
+                probe = await armDelivery(probeTarget, CHECK_KEY_PROBE)
+              },
+            )
+            checkViaKeyboard = toggled === 'changed' || KEY_WAS_SENT.has(toggled)
+            checkKeyStrayed = toggled === 'strayed'
             if (toggled === 'changed') {
+              checkInputSent = true
+              checkStateConfirmed = true
               inputMode = 'trusted'
               extra.keyboard_fallback = true
               extra.intercepted_by = ht.blocker ?? null
@@ -4562,6 +4735,35 @@ export async function execAct(args: unknown, ctx?: ExecContext): Promise<Command
               // The Space carried none: say so rather than drop them unseen.
               if (modifiers !== 0) extra.modifiers_ignored = true
               break
+            }
+            // #710: a Space went in and the state did not read as wanted.
+            // Whether the key ARRIVED splits two stories with different
+            // remedies: a control that ignored it (try another route), and
+            // a tab that is discarding input (recover the tab; no route
+            // into this page works until then).
+            if (KEY_WAS_SENT.has(toggled) && probe) {
+              const armed: DeliveryProbe = probe
+              probe = null
+              delivered = await judgeDelivery(await armed.read())
+              if (delivered === 'no') {
+                return {
+                  ok: false,
+                  status: 'error',
+                  error: undeliveredError(a.action),
+                  data: {
+                    action: a.action,
+                    target,
+                    ...selectorFacts,
+                    ...(peMiss ? { pointer_events_none: true } : {}),
+                    intercepted_by: ht.blocker ?? null,
+                    keyboard_tried: toggled,
+                    input: 'trusted',
+                    input_delivered: 'no',
+                    check_reads_state: true,
+                    ...localDiagnostics(tabId, startedAt, urlBefore),
+                  },
+                }
+              }
             }
             // The point to teach. A Space the control did not consume
             // SCROLLS the page (the default action on a focused non-button),
@@ -4610,8 +4812,15 @@ export async function execAct(args: unknown, ctx?: ExecContext): Promise<Command
                 intercepted_by: ht.blocker ?? null,
                 ...(point ? { click_point: [Math.round(point.x), Math.round(point.y)] } : {}),
                 keyboard_tried: toggled,
-                // "trusted" exactly when a Space did reach the page.
+                // "trusted" exactly when a Space was sent.
                 input: keySent ? 'trusted' : 'none',
+                // Whether it arrived (#710); absent when none was sent.
+                ...(extra.input_delivered !== undefined
+                  ? { input_delivered: extra.input_delivered }
+                  : {}),
+                ...(extra.input_delivered_reason !== undefined
+                  ? { input_delivered_reason: extra.input_delivered_reason }
+                  : {}),
                 check_reads_state: true,
               },
             }
@@ -4634,9 +4843,14 @@ export async function execAct(args: unknown, ctx?: ExecContext): Promise<Command
                 },
               }
             }
+            // Armed here, not with the other verbs' probes (#710): only now
+            // is it known that a click goes in at all, and the reads above
+            // must not be counted as the action's own events.
+            probe = await armDelivery(probeTarget, CHECK_CLICK_PROBE)
             await trustedClick(elementSession, dp, { modifiers, deadline: budgetDeadline })
             inputMode = 'trusted'
             clickedAt = dp
+            checkInputSent = true
           }
           // dp null (same-process frame position unreadable): fall through
           // to the state read-back, whose force path is the honest fallback
@@ -4672,6 +4886,7 @@ export async function execAct(args: unknown, ctx?: ExecContext): Promise<Command
         }
         if (now.kind !== 'none' && now.state === String(want)) {
           extra.checked = now.state
+          checkStateConfirmed = clickedAt !== null
         } else if (native) {
           await callOn(
             elementSession,
@@ -4687,7 +4902,12 @@ export async function execAct(args: unknown, ctx?: ExecContext): Promise<Command
             [want],
           )
           inputMode = 'synthetic'
-          extra.synthetic_reason = 'the real click did not change the control state'
+          // No click was sent when the control has no position to click (a
+          // `display: none` input under a styled label): saying a real
+          // click "did not change" it read as a tab dropping input.
+          extra.synthetic_reason = clickedAt
+            ? 'the real click did not change the control state'
+            : 'the control has no position to click, so no click was sent'
           extra.checked = String(want)
         } else if (!clickedAt) {
           // Nothing went in and there is nothing to force.
@@ -5181,90 +5401,25 @@ export async function execAct(args: unknown, ctx?: ExecContext): Promise<Command
     }
   }
 
-  let delivered: DeliveryOutcome | null = null
   if (probe) {
     // Read on every armed path, so the probe is always disarmed; only ACTED
     // on for trusted input (the synthetic fallbacks produce no trusted event
-    // by definition, and `type ""` dispatches nothing at all).
+    // by definition, and `type ""` dispatches nothing at all). A check that
+    // ended by forcing a native input still SENT a click first (#710), and
+    // whether that click arrived is the difference between a widget that
+    // swallowed it and a tab that is dropping input.
     const reading = await probe.read()
-    if (inputMode === 'trusted') {
-      delivered = reading.outcome
-      let unknownReason = reading.reason
-      // The probe watches ONE document (the one it was armed in). A zero
-      // count with a nested browsing context below the target could mean the
-      // event landed there instead, so it is downgraded unless the absence
-      // is conclusive; the reason is NAMED rather than left as a bare
-      // "unknown" (2026-08-15 QA-operator rider).
-      if (delivered === 'no') {
-        const conclusive = await absenceIsConclusive(
-          probeTarget,
-          objectId ? { session: elementSession, objectId } : null,
-        )
-        if (!conclusive) {
-          delivered = 'unknown'
-          unknownReason =
-            'the probe counted nothing, but a nested frame below the target ' +
-            'could have received it (the probe watches the target document only)'
-        } else if (extra.target_invisible === true) {
-          // #629: an invisible target that got no event explains itself (the
-          // input went where the page shows something else), so this is NOT
-          // an observation of the tab swallowing input. Stamping it made
-          // `chrome_health` call a healthy tab broken, the second of two
-          // wrong signals toward the same wrong recovery. Nothing is cleared
-          // either: this miss says nothing about the tab in either direction.
-        } else if (!chooserInterceptedSince(tabId, startedAt)) {
-          // Observed swallowed: stamp the evidence the health read reports
-          // (#188). Only the CONCLUSIVE no, because an unknown must not
-          // masquerade as observed suppression, and NOT when a file chooser
-          // was intercepted: that check outranks `delivered` at the failure
-          // site below (interception proves the action ran in the page), so
-          // evidence stamped here would contradict the verdict the command
-          // itself returns. The cross-clear spends any standing positive
-          // stamp: the two stores tell ONE story, the last conclusive
-          // verdict, and a stale input_ok beside fresh swallow evidence
-          // would be the contradiction (#202; the mirror clear is in the
-          // yes branch below).
-          recordSwallowedInput(tabId, a.action)
-          clearProvenDelivery(tabId)
-        }
-      } else if (delivered === 'yes') {
-        // Proven delivered: whatever was swallowing input has stopped, and
-        // the positive stamp carries the SAME verdict this payload ships
-        // (#202 QA round: a counted-only gate left the navigating click,
-        // the field's design case, unstamped while input_delivered said
-        // yes beside it). `urlBefore`/`navSeqBefore` tie the proof to the
-        // PRE-navigation document; health judges identity from them.
-        clearSwallowedInput(tabId)
-        recordProvenDelivery(tabId, a.action, urlBefore, navSeqBefore)
-      }
-      extra.input_delivered = delivered
-      if (delivered === 'unknown' && unknownReason) {
-        extra.input_delivered_reason = unknownReason
-      }
-      // #176 diagnosis fields. The per-type counts split "press arrived,
-      // click never composed" from "click composed, default action gated";
-      // `default_prevented` names the one page-side gate we can see; the
-      // activation state is what navigation-class default actions key on,
-      // read from the probed frame itself.
-      if (reading.events && Object.keys(reading.events).length > 0) {
-        extra.input_events = reading.events
-      }
-      if (reading.clickDefaultPrevented !== undefined) {
-        extra.default_prevented = reading.clickDefaultPrevented
-      }
-      const clickFamily =
-        a.action === 'click' || a.action === 'double_click' || a.action === 'right_click'
-      if (reading.userActivation && clickFamily) {
-        extra.user_activation = {
-          active: reading.userActivation.active,
-          has_been_active: reading.userActivation.hasBeenActive,
-        }
-      }
-      if (reading.clickTarget && clickFamily) {
-        extra.click_target = reading.clickTarget
+    if (inputMode === 'trusted' || checkInputSent) {
+      delivered = await judgeDelivery(reading)
+      if (inputMode === 'synthetic' && delivered === 'no') {
+        extra.synthetic_reason = 'the real click never reached the page'
       }
     }
   }
+  // An undelivered act FAILS below. Not one that was then carried out
+  // another way: a native checkbox set directly after its click was dropped
+  // is in the asked state, and says how it got there (#710).
+  const undelivered = delivered === 'no' && inputMode === 'trusted'
 
   // #168: `timeout_ms` WITHOUT a condition is a patience knob, not a named
   // outcome. It widens this one settle window (one probe, one verdict, under
@@ -5281,7 +5436,7 @@ export async function execAct(args: unknown, ctx?: ExecContext): Promise<Command
   let settleResult: SettleResult
   let settleAskedMs: number
   let settleWindowMs: number
-  if (!hasWaitCondition && agentTimeoutMs !== null && delivered !== 'no') {
+  if (!hasWaitCondition && agentTimeoutMs !== null && !undelivered) {
     settleAskedMs = agentTimeoutMs
     settleWindowMs = clampToBudget(settleAskedMs)
     const racedSettle = await raceStandingDialog(tabId, settle(tabId, { maxMs: settleWindowMs }))
@@ -5329,7 +5484,7 @@ export async function execAct(args: unknown, ctx?: ExecContext): Promise<Command
   // timeout learning nothing. Dialog-raced for the same reason the wait
   // branch is: the poll's evaluates would queue behind a suspended renderer
   // and spend the timeout on a cause known by name the moment it opened.
-  if (hasWaitCondition && delivered !== 'no' && !chooserInterceptedSince(tabId, startedAt)) {
+  if (hasWaitCondition && !undelivered && !chooserInterceptedSince(tabId, startedAt)) {
     const waitStart = Date.now()
     // Clamped like the widened settle: the backend sizes a single act's
     // budget to fit its declared wait, so the clamp only bites where the
@@ -5527,7 +5682,12 @@ export async function execAct(args: unknown, ctx?: ExecContext): Promise<Command
       data: { ...data, chooser_intercepted: true },
     }
   }
-  if (delivered === 'no') {
+  if (undelivered) {
+    // `state_unchanged` means the input went in and the control stayed put
+    // (#706). Here nothing arrived, which is a different failure with a
+    // different remedy, so the payload must not say both (review catch).
+    // `checked` stays: it is a reading, true either way.
+    delete data.state_unchanged
     const error =
       extra.target_invisible === true
         ? invisibleUndeliveredError(a.action)
@@ -5579,6 +5739,7 @@ export const __test = {
   resolveTarget,
   performWait,
   buildVerification,
+  localDiagnostics,
   waitMissReport,
   waitMissReportExpression,
   cssResolveExpression,

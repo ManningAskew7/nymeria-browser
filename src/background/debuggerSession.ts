@@ -59,11 +59,21 @@ const CAPTURE_DOMAINS = ['Runtime', 'Network', 'Page', 'Log'] as const
  * Domains enabled on every auto-attached FRAME session (#177). A
  * cross-origin iframe is its own target in its own process: nothing it
  * logs, throws, fetches, or has refused by policy reaches the root
- * session's streams. Same set as the root minus `Page`: dialog ownership
- * and chooser interception are tab-scoped concerns the root enable already
- * covers, and enabling Page per-frame buys nothing here.
+ * session's streams.
+ *
+ * `Page` joined the set for DOWNLOADS (#627): a download started inside a
+ * cross-origin frame reports `Page.downloadWillBegin` on that frame's
+ * session and nowhere else (measured, Chrome 153), so without it the click
+ * read as a canceled request in the frame and nothing more. What the enable
+ * does NOT do, measured the same day with it on and off: move or duplicate
+ * dialog events. A frame's `alert` still raises `javascriptDialogOpening` on
+ * the ROOT session only, and is answered there, so dialog ownership stays
+ * where `dialogs.ts` has it. The frame session also starts emitting its own
+ * load lifecycle events, which nothing here reads. File-chooser interception
+ * is still armed on the root alone, so a file input inside a cross-origin
+ * frame is not intercepted (main-repo backlog #711).
  */
-const FRAME_CAPTURE_DOMAINS = ['Runtime', 'Network', 'Log'] as const
+const FRAME_CAPTURE_DOMAINS = ['Runtime', 'Network', 'Log', 'Page'] as const
 
 /**
  * Bounds on what `Network.enable` makes Chrome HOLD for us (C-09).

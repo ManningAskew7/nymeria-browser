@@ -4,6 +4,7 @@ import { CdpCallTimeout, resetForTests as resetDebugger } from '../debuggerSessi
 import { resetWheelAckLatchForTests } from '../input'
 import { push as pushConsole, resetForTests as resetConsole } from '../consoleBuffer'
 import { push as pushNetwork, resetForTests as resetNetwork } from '../networkBuffer'
+import { __test as downloadsTest, resetForTests as resetDownloads } from '../downloads'
 import { provenDelivery, resetForTests as resetDelivery, suppressionEvidence } from '../delivery'
 import {
   chooserInterceptedSince,
@@ -228,6 +229,11 @@ interface MockOptions {
   /** What the value read answers once a KEY event has gone in (#621): models
    *  a checkbox that a Space press toggles. Unset means keys change nothing. */
   valueAfterKey?: string | null
+  /** What the value read answers once a mouse PRESS has gone in (#710):
+   *  models a native checkbox whose click takes. Unset means a click
+   *  changes nothing, which is what sends a native check down its force
+   *  path. */
+  valueAfterClick?: string
   /** true models a document containing iframes, where the probe sees one only. */
   pageHasFrames?: boolean
   /** false models a target inside an iframe the probe never watched. */
@@ -326,7 +332,11 @@ function installCdpMock(opts: MockOptions = {}) {
   let axStateReadsAfterInput = 0
   let mousePresses = 0
   const currentValue = () =>
-    keyEvents > 0 && 'valueAfterKey' in opts ? (opts.valueAfterKey ?? null) : value
+    keyEvents > 0 && 'valueAfterKey' in opts
+      ? (opts.valueAfterKey ?? null)
+      : mousePresses > 0 && opts.valueAfterClick !== undefined
+        ? opts.valueAfterClick
+        : value
 
   // Every method that needs the renderer's main thread. A page suspended by its
   // own dialog answers NONE of them, which is what makes a single-method hang
@@ -676,6 +686,7 @@ beforeEach(() => {
   resetDebugger()
   resetConsole()
   resetNetwork()
+  resetDownloads()
   resetDelivery()
   resetNavWatch()
   resetWheelAckLatchForTests()
@@ -3919,15 +3930,13 @@ describe('input delivery', () => {
     }
   })
 
-  it('does not probe the verbs that verify themselves or never enter input', async () => {
-    // `select` and `check` run in-page, and `check` already verifies itself
-    // by re-reading the control. (`fill` used to be in this list on the gate
+  it('does not probe a verb that never enters input', async () => {
+    // `select` runs in-page. (`fill` used to be in this list on the gate
     // rationale; #176 moved it to the probed set through its trusted `input`
-    // event, because a dead frame document reads the same as the gate.)
-    for (const [action, extra] of [
-      ['select', { value: 'Option 2' }],
-      ['check', {}],
-    ] as const) {
+    // event, because a dead frame document reads the same as the gate.
+    // `check` was here too, on the grounds that it verifies itself by
+    // re-reading the control; #710 probes it, in its own block below.)
+    for (const [action, extra] of [['select', { value: 'Option 2' }]] as const) {
       resetRefs()
       resetDelivery()
       setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
@@ -3949,6 +3958,333 @@ describe('input delivery', () => {
         `${action} must not pay for a probe it does not need`,
       ).toHaveLength(0)
     }
+  })
+
+  describe('check and uncheck (#710)', () => {
+    const deliveryWorlds = (cdp: ReturnType<typeof installCdpMock>) =>
+      cdp.mock.calls.filter(
+        (c) =>
+          c[1] === 'Page.createIsolatedWorld' &&
+          (c[2] as { worldName?: string }).worldName === 'nymeria_delivery_probe',
+      )
+    /** The arm expressions sent, each naming the event types it listens for. */
+    const arms = (cdp: ReturnType<typeof installCdpMock>) =>
+      cdp.mock.calls
+        .filter(
+          (c) =>
+            c[1] === 'Runtime.evaluate' &&
+            (c[2] as { contextId?: number }).contextId === 77 &&
+            String((c[2] as { expression?: string }).expression ?? '').includes('addEventListener'),
+        )
+        .map((c) => String((c[2] as { expression: string }).expression))
+    const forced = (cdp: ReturnType<typeof installCdpMock>) =>
+      cdp.mock.calls.some(
+        (c) =>
+          c[1] === 'Runtime.callFunctionOn' &&
+          String((c[2] as { functionDeclaration?: string }).functionDeclaration ?? '').includes(
+            'this.checked = want',
+          ),
+      )
+    const CUSTOM = { nativeCheckable: false, axChecked: 'false' } as const
+
+    it('names a click that never arrived, not a control that ignored it', async () => {
+      // Both read "state unchanged". The remedies are opposite: recover the
+      // tab, or try a different gesture on a healthy one.
+      setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
+      installCdpMock({ ...CUSTOM, deliveryCount: 0 })
+
+      const result = await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+
+      expect(result.ok).toBe(false)
+      expect(result.error).toMatch(/the page received no event/)
+      expect(result.error).not.toMatch(/was sent, but/)
+      const data = result.data as Record<string, unknown>
+      expect(data.input_delivered).toBe('no')
+      // "The input went in and the control stayed put" is the OTHER failure.
+      expect('state_unchanged' in data).toBe(false)
+      expect(data.checked, 'the reading itself is true either way').toBe('false')
+      expect(data.check_reads_state).toBe(true)
+      expect((await suppressionEvidence(TAB))?.action).toBe('check')
+    })
+
+    it('keeps the ignored-control failure when the click did arrive', async () => {
+      setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
+      installCdpMock({ ...CUSTOM, deliveryCount: 3 })
+
+      const result = await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+
+      expect(result.ok).toBe(false)
+      expect(result.error).toMatch(/was sent, but @e1 reads unchecked afterwards/)
+      const data = result.data as Record<string, unknown>
+      expect(data.input_delivered).toBe('yes')
+      expect(data.state_unchanged).toBe(true)
+      expect(await suppressionEvidence(TAB)).toBeNull()
+      expect((await provenDelivery(TAB))?.action).toBe('check')
+    })
+
+    it('says a native box was set directly because its click never arrived', async () => {
+      // Still a success: the box is in the asked state. But "the tab is
+      // dropping input" used to be invisible here, and it is the reason the
+      // next click on this page fails.
+      setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
+      const cdp = installCdpMock({ value: 'false', deliveryCount: 0 })
+
+      const result = await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+
+      expect(result.ok).toBe(true)
+      const data = result.data as Record<string, unknown>
+      expect(data.input).toBe('synthetic')
+      expect(data.input_delivered).toBe('no')
+      expect(data.synthetic_reason).toMatch(/never reached the page/)
+      expect(data.checked).toBe('true')
+      expect(forced(cdp)).toBe(true)
+      expect((await suppressionEvidence(TAB))?.action).toBe('check')
+    })
+
+    it('does not claim a click it never sent when a native box has no position', async () => {
+      // A display:none input under a styled label: nothing to click, so the
+      // property is set directly. "The real click did not change it" read
+      // as a tab dropping input, about a click that was never made.
+      setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
+      const cdp = installCdpMock({ value: 'false', geometry: null, deliveryCount: 0 })
+
+      const result = await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+
+      expect(result.ok).toBe(true)
+      const data = result.data as Record<string, unknown>
+      expect(data.input).toBe('synthetic')
+      expect(data.synthetic_reason).toMatch(/no position to click, so no click was sent/)
+      expect('input_delivered' in data).toBe(false)
+      expect(inputEventTypes(cdp)).toHaveLength(0)
+      expect(deliveryWorlds(cdp)).toHaveLength(0)
+    })
+
+    it('says a native box was set directly although its click arrived', async () => {
+      setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
+      const cdp = installCdpMock({ value: 'false', deliveryCount: 3 })
+
+      const result = await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+
+      expect(result.ok).toBe(true)
+      const data = result.data as Record<string, unknown>
+      expect(data.input).toBe('synthetic')
+      expect(data.input_delivered).toBe('yes')
+      expect(data.synthetic_reason).toMatch(/did not change the control state/)
+      expect(forced(cdp)).toBe(true)
+      expect(await suppressionEvidence(TAB)).toBeNull()
+    })
+
+    it('never fails a check whose control changed, whatever the probe counted', async () => {
+      // The state read-back is the stronger evidence. A probe that missed
+      // must not turn a working check into a failure or a swallow stamp.
+      setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
+      const cdp = installCdpMock({ value: 'false', valueAfterClick: 'true', deliveryCount: 0 })
+
+      const result = await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+
+      expect(result.ok).toBe(true)
+      const data = result.data as Record<string, unknown>
+      expect(data.input).toBe('trusted')
+      expect(data.checked).toBe('true')
+      expect(data.input_delivered).toBe('unknown')
+      expect(data.input_delivered_reason).toMatch(/changed state after the input/)
+      expect(forced(cdp)).toBe(false)
+      expect(await suppressionEvidence(TAB)).toBeNull()
+    })
+
+    it('reports delivery on an ordinary successful check', async () => {
+      setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
+      const cdp = installCdpMock({ value: 'false', valueAfterClick: 'true' })
+
+      const result = await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+
+      expect(result.ok).toBe(true)
+      expect((result.data as Record<string, unknown>).input_delivered).toBe('yes')
+      expect(arms(cdp)).toHaveLength(1)
+      expect(arms(cdp)[0]).toMatch(/mousedown/)
+      expect(arms(cdp)[0]).not.toMatch(/keydown/)
+    })
+
+    it.each([
+      ['a box already in the asked state', { value: 'true' }],
+      ['an element that reports no state', { nativeCheckable: false }],
+      ['a custom control with no position', { ...CUSTOM, geometry: null }],
+      [
+        'a covered control out of the tab order',
+        { hit: { hit: false, blocker: 'div.cover' }, value: 'false', tabReachable: false },
+      ],
+    ] as const)('arms no probe for %s: nothing is sent', async (_label, opts) => {
+      setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
+      const cdp = installCdpMock({ ...opts, deliveryCount: 0 } as Parameters<typeof installCdpMock>[0])
+
+      const result = await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+
+      expect(deliveryWorlds(cdp)).toHaveLength(0)
+      expect('input_delivered' in ((result.data ?? {}) as Record<string, unknown>)).toBe(false)
+      expect(await suppressionEvidence(TAB)).toBeNull()
+    })
+
+    it('arms the click probe after the hit test and before the press', async () => {
+      // Armed with the other verbs' probes it would sit through the state
+      // read, the scroll and the hit test, on a route not yet chosen.
+      setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
+      const cdp = installCdpMock({ value: 'false', valueAfterClick: 'true' })
+
+      await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+
+      const calls = cdp.mock.calls
+      const armedAt = calls.findIndex(
+        (c) =>
+          c[1] === 'Runtime.evaluate' &&
+          (c[2] as { contextId?: number }).contextId === 77 &&
+          String((c[2] as { expression?: string }).expression ?? '').includes('addEventListener'),
+      )
+      const hitAt = calls.findIndex(
+        (c) =>
+          c[1] === 'Runtime.callFunctionOn' &&
+          String((c[2] as { functionDeclaration?: string }).functionDeclaration ?? '').includes(
+            'elementFromPoint',
+          ),
+      )
+      const pressAt = calls.findIndex(
+        (c) => c[1] === 'Input.dispatchMouseEvent' && (c[2] as { type: string }).type === 'mousePressed',
+      )
+      expect(hitAt).toBeGreaterThan(-1)
+      expect(armedAt).toBeGreaterThan(hitAt)
+      expect(pressAt).toBeGreaterThan(armedAt)
+    })
+
+    it('blames an invisible custom control, not the tab, when its click vanished', async () => {
+      // The click route keeps the click family's reading (#629).
+      setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
+      installCdpMock({ ...CUSTOM, visible: false, deliveryCount: 0 })
+
+      const result = await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+
+      expect(result.ok).toBe(false)
+      expect(result.error).toMatch(/The target is invisible/)
+      expect(await suppressionEvidence(TAB)).toBeNull()
+    })
+
+    describe('by keyboard', () => {
+      const COVERED = { hit: { hit: false, blocker: 'div.cover' }, value: 'false' } as const
+
+      it('probes for the key, not for a click', async () => {
+        setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
+        const cdp = installCdpMock({ ...COVERED, valueAfterKey: 'true' })
+
+        const result = await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+
+        expect(result.ok).toBe(true)
+        const data = result.data as Record<string, unknown>
+        expect(data.keyboard_fallback).toBe(true)
+        expect(data.input_delivered).toBe('yes')
+        expect(arms(cdp)).toHaveLength(1)
+        expect(arms(cdp)[0]).toMatch(/keydown/)
+        expect(arms(cdp)[0]).not.toMatch(/mousedown/)
+      })
+
+      it('arms after the control holds focus and before the key', async () => {
+        setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
+        const cdp = installCdpMock({ ...COVERED, valueAfterKey: 'true' })
+
+        await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+
+        const calls = cdp.mock.calls
+        const armedAt = calls.findIndex(
+          (c) =>
+            c[1] === 'Runtime.evaluate' &&
+            (c[2] as { contextId?: number }).contextId === 77 &&
+            String((c[2] as { expression?: string }).expression ?? '').includes('addEventListener'),
+        )
+        expect(armedAt).toBeGreaterThan(calls.findIndex((c) => c[1] === 'DOM.focus'))
+        expect(calls.findIndex((c) => c[1] === 'Input.dispatchKeyEvent')).toBeGreaterThan(armedAt)
+      })
+
+      it('names a Space that never arrived as dropped input, not as a control that ignored it', async () => {
+        setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
+        installCdpMock({ ...COVERED, valueAfterKey: 'false', deliveryCount: 0 })
+
+        const result = await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+
+        expect(result.ok).toBe(false)
+        expect(result.error).toMatch(/the page received no event/)
+        expect(result.error).not.toMatch(/covered/)
+        const data = result.data as Record<string, unknown>
+        expect(data.input_delivered).toBe('no')
+        expect(data.keyboard_tried).toBe('unchanged')
+        expect(data.input).toBe('trusted')
+        expect(data.intercepted_by).toBe('div.cover')
+        expect(data.check_reads_state).toBe(true)
+        expect('click_point' in data, 'no route is taught into a tab that drops input').toBe(false)
+        expect((await suppressionEvidence(TAB))?.action).toBe('check')
+      })
+
+      it('does not excuse a dropped Space because the control is invisible', async () => {
+        // An invisible target explains a CLICK that hit something else. A
+        // Space goes to the focused element wherever it is drawn, and the
+        // styled checkbox this route exists for is usually opacity 0.
+        setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
+        installCdpMock({ ...COVERED, valueAfterKey: 'false', visible: false, deliveryCount: 0 })
+
+        const result = await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+
+        expect(result.error).toMatch(/Input to this tab is most likely suppressed/)
+        expect(result.error).not.toMatch(/The target is invisible/)
+        expect((await suppressionEvidence(TAB))?.action).toBe('check')
+      })
+
+      it('keeps the covered refusal, with the delivery verdict, when the Space arrived and changed nothing', async () => {
+        setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
+        installCdpMock({ ...COVERED, valueAfterKey: 'false', deliveryCount: 2 })
+
+        const result = await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+
+        expect(result.ok).toBe(false)
+        expect(result.error).not.toMatch(/the page received no event/)
+        const data = result.data as Record<string, unknown>
+        expect(data.keyboard_tried).toBe('unchanged')
+        expect(data.input_delivered).toBe('yes')
+        expect(await suppressionEvidence(TAB)).toBeNull()
+      })
+
+      it('does not blame the tab when focus left the control around the key', async () => {
+        // A key goes where focus is. If a widget grabbed focus into an
+        // embedded frame, the keydown fired in a document this probe does
+        // not watch: a zero count says nothing about the tab.
+        setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
+        installCdpMock({ ...COVERED, focusAfterKey: false, deliveryCount: 0 })
+
+        const result = await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+
+        expect(result.ok).toBe(false)
+        expect(result.error).not.toMatch(/the page received no event/)
+        const data = result.data as Record<string, unknown>
+        expect(data.keyboard_tried).toBe('strayed')
+        expect(data.input_delivered).toBe('unknown')
+        expect(data.input_delivered_reason).toMatch(/focus left the control/)
+        expect(await suppressionEvidence(TAB)).toBeNull()
+      })
+
+      it('says unknown, and fails nothing extra, when the page has frames the probe cannot see into', async () => {
+        setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
+        installCdpMock({
+          ...COVERED,
+          valueAfterKey: 'false',
+          deliveryCount: 0,
+          pageHasFrames: true,
+          targetInTopDocument: false,
+        })
+
+        const result = await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+
+        const data = result.data as Record<string, unknown>
+        expect(result.error).not.toMatch(/the page received no event/)
+        expect(data.input_delivered).toBe('unknown')
+        expect(data.input_delivered_reason).toMatch(/nested frame/)
+        expect(await suppressionEvidence(TAB)).toBeNull()
+      })
+    })
   })
 
   it('arms the probe after target resolution so setup cannot be counted as delivery', async () => {
@@ -7658,6 +7994,234 @@ describe('ref fingerprints', () => {
  * before cross within the class), and every entry says which side of the
  * origin line it is on.
  */
+describe('a click that starts a download (#627)', () => {
+  const EXPORT = 'https://example.com/export?kind=csv'
+
+  /** The request Chrome cancels when it turns a navigation into a download. */
+  function canceledNavigation(url = EXPORT): void {
+    pushNetwork(TAB, {
+      url,
+      method: 'GET',
+      status: 200,
+      mime_type: 'text/csv',
+      error: 'canceled',
+      resource_type: 'Document',
+      ts: Date.now() + 5_000,
+    })
+  }
+
+  /**
+   * Stage the download event. Called right after `execAct` is CALLED and
+   * before it is awaited, so the record falls inside the act's window the
+   * way a real one does (the window opens when the command starts).
+   */
+  function downloadBegins(url = EXPORT, guid = 'g1', filename = 'export.csv'): void {
+    downloadsTest.begin(TAB, { guid, url, suggestedFilename: filename }, undefined)
+    downloadsTest.progress(TAB, { guid, state: 'completed', receivedBytes: 23, totalBytes: 23 })
+  }
+
+  it('reports the download and not a failed request', async () => {
+    setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
+    installCdpMock()
+    canceledNavigation()
+
+    const pending = execAct({ tab_id: TAB, action: 'click', ref: '@e1' })
+    downloadBegins()
+    const result = await pending
+
+    expect(result.ok).toBe(true)
+    const data = result.data as Record<string, unknown>
+    expect(data.downloads).toEqual([
+      {
+        url: EXPORT,
+        suggested_filename: 'export.csv',
+        state: 'completed',
+        received_bytes: 23,
+        total_bytes: 23,
+      },
+    ])
+    expect('failed_requests' in data, 'the canceled request WAS the download').toBe(false)
+    expect('downloads_total' in data).toBe(false)
+  })
+
+  it('still reports the canceled navigation as failed when nothing downloaded', async () => {
+    // The control: the same request with no download event is the failure
+    // it looks like (the site or an extension canceled the page load).
+    setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
+    installCdpMock()
+    canceledNavigation()
+
+    const result = await execAct({ tab_id: TAB, action: 'click', ref: '@e1' })
+
+    const data = result.data as { failed_requests?: Array<{ url: string }>; downloads?: unknown }
+    expect(data.failed_requests?.map((e) => e.url)).toEqual([EXPORT])
+    expect('downloads' in data).toBe(false)
+  })
+
+  it('waits for a download event that lands after the request was canceled', async () => {
+    // Measured order: `loadingFailed` first, the download event a few
+    // milliseconds later. A payload built between the two carried the false
+    // failure and no download.
+    vi.useFakeTimers()
+    try {
+      setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
+      installCdpMock()
+      canceledNavigation()
+      const built = __test.buildVerification({
+        action: 'click',
+        target: '@e1',
+        tabId: TAB,
+        startedAt: Date.now(),
+        urlBefore: TAB_URL,
+        navSeqBefore: 0,
+        objectId: null,
+        elementSession: TAB,
+        inputMode: 'trusted',
+        settleResult: null,
+        budgetDeadline: null,
+      })
+      await vi.advanceTimersByTimeAsync(60)
+      downloadsTest.begin(TAB, { guid: 'late', url: EXPORT, suggestedFilename: 'export.csv' }, undefined)
+      await vi.advanceTimersByTimeAsync(60)
+      const data = await built
+
+      expect((data.downloads as unknown[]).length).toBe(1)
+      expect('failed_requests' in data).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not hold a payload past the command budget for it', async () => {
+    vi.useFakeTimers()
+    try {
+      setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
+      installCdpMock()
+      canceledNavigation()
+      let done = false
+      const built = __test
+        .buildVerification({
+          action: 'click',
+          target: '@e1',
+          tabId: TAB,
+          startedAt: Date.now(),
+          urlBefore: TAB_URL,
+          navSeqBefore: 0,
+          objectId: null,
+          elementSession: TAB,
+          inputMode: 'trusted',
+          settleResult: null,
+          budgetDeadline: Date.now() - 1,
+        })
+        .then((d) => {
+          done = true
+          return d
+        })
+      await vi.advanceTimersByTimeAsync(5)
+      expect(done, 'a spent budget buys no wait').toBe(true)
+      expect(((await built).failed_requests as unknown[]).length).toBe(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('reports a download that made no request at all (a blob, a download attribute)', async () => {
+    setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
+    installCdpMock()
+
+    const pending = execAct({ tab_id: TAB, action: 'click', ref: '@e1' })
+    downloadBegins('blob:https://example.com/1f0c', 'g1', 'report.csv')
+    const result = await pending
+
+    const data = result.data as { downloads?: Array<Record<string, unknown>> }
+    expect(data.downloads?.[0]).toMatchObject({
+      url: 'blob:https://example.com/1f0c',
+      suggested_filename: 'report.csv',
+    })
+  })
+
+  it('leaves a download from before the action out of its result', async () => {
+    setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
+    installCdpMock()
+    downloadsTest.begin(TAB, { guid: 'old', url: EXPORT, suggestedFilename: 'old.csv' }, undefined)
+    await new Promise((resolve) => setTimeout(resolve, 5))
+
+    const result = await execAct({ tab_id: TAB, action: 'click', ref: '@e1' })
+
+    expect('downloads' in (result.data as Record<string, unknown>)).toBe(false)
+  })
+
+  it('keeps a real failure beside the download', async () => {
+    setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
+    installCdpMock()
+    canceledNavigation()
+    pushNetwork(TAB, {
+      url: 'https://example.com/api/audit',
+      method: 'POST',
+      status: 500,
+      resource_type: 'Fetch',
+      ts: Date.now() + 5_000,
+    })
+
+    const pending = execAct({ tab_id: TAB, action: 'click', ref: '@e1' })
+    downloadBegins()
+    const result = await pending
+
+    const data = result.data as { failed_requests?: Array<{ url: string }>; downloads?: unknown[] }
+    expect(data.downloads).toHaveLength(1)
+    expect(data.failed_requests?.map((e) => e.url)).toEqual(['https://example.com/api/audit'])
+  })
+
+  it('lists the newest five and says how many there were', async () => {
+    setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
+    installCdpMock()
+
+    const pending = execAct({ tab_id: TAB, action: 'click', ref: '@e1' })
+    for (let i = 0; i < 7; i++) {
+      downloadsTest.begin(
+        TAB,
+        { guid: `g${i}`, url: `https://example.com/f${i}`, suggestedFilename: `f${i}.bin` },
+        undefined,
+      )
+    }
+    const result = await pending
+
+    const data = result.data as { downloads?: Array<{ url: string }>; downloads_total?: number }
+    expect(data.downloads?.map((d) => d.url)).toEqual(
+      [2, 3, 4, 5, 6].map((i) => `https://example.com/f${i}`),
+    )
+    expect(data.downloads_total).toBe(7)
+  })
+
+  it('puts the download ahead of the diagnostics, where a capped view keeps it', async () => {
+    setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
+    installCdpMock()
+
+    const pending = execAct({ tab_id: TAB, action: 'click', ref: '@e1' })
+    downloadBegins()
+    pushConsole(TAB, { level: 'error', text: 'boom', ts: Date.now() + 5 })
+    const keys = Object.keys((await pending).data as Record<string, unknown>)
+
+    expect(keys.indexOf('downloads')).toBeGreaterThan(-1)
+    expect(keys.indexOf('downloads')).toBeLessThan(keys.indexOf('console_errors'))
+  })
+
+  it('composes the download into the diagnostics every early exit spreads', async () => {
+    // The dialog, stall and budget exits return `localDiagnostics` alone,
+    // so that is where the download and the unmarked request must agree.
+    setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
+    installCdpMock()
+    canceledNavigation()
+    const data = __test.localDiagnostics(TAB, Date.now(), TAB_URL)
+    expect(data.failed_requests).toHaveLength(1)
+
+    downloadsTest.begin(TAB, { guid: 'g1', url: EXPORT, suggestedFilename: 'export.csv' }, undefined)
+    const after = __test.localDiagnostics(TAB, Date.now() - 10, TAB_URL)
+    expect(after.downloads).toHaveLength(1)
+    expect('failed_requests' in after).toBe(false)
+  })
+})
+
 describe('failed_requests classification', () => {
   const future = () => Date.now() + 5_000
 
