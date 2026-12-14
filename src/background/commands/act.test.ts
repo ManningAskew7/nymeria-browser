@@ -189,6 +189,11 @@ interface MockOptions {
   focusLanded?: boolean
   /** Thrown by the focus read, to model a context destroyed by a navigation. */
   focusReadThrows?: string
+  /** Thrown by `DOM.focus`, to model an element that cannot take focus. */
+  domFocusThrows?: string
+  /** What the value read answers once a KEY event has gone in (#621): models
+   *  a checkbox that a Space press toggles. Unset means keys change nothing. */
+  valueAfterKey?: string | null
   /** true models a document containing iframes, where the probe sees one only. */
   pageHasFrames?: boolean
   /** false models a target inside an iframe the probe never watched. */
@@ -265,6 +270,7 @@ function installCdpMock(opts: MockOptions = {}) {
     textEntry = false,
     focusLanded = true,
     focusReadThrows,
+    domFocusThrows,
     selectorResult,
     matchCount,
     matchCountCapped,
@@ -280,7 +286,10 @@ function installCdpMock(opts: MockOptions = {}) {
   const TRUST_CONTEXT = 88
   let dispatched = false
   let inputEvents = 0
+  let keyEvents = 0
   let pointProbeCalls = 0
+  const currentValue = () =>
+    keyEvents > 0 && 'valueAfterKey' in opts ? (opts.valueAfterKey ?? null) : value
 
   // Every method that needs the renderer's main thread. A page suspended by its
   // own dialog answers NONE of them, which is what makes a single-method hang
@@ -296,9 +305,11 @@ function installCdpMock(opts: MockOptions = {}) {
     if (rendererHangs && RENDERER_BOUND.has(method)) return new Promise<never>(() => {})
     // Recorded BEFORE the ack-hang return, so combining this with
     // `rendererHangsAfterDispatch` models what it reads as.
+    if (method === 'DOM.focus' && domFocusThrows) throw new Error(domFocusThrows)
     if (method.startsWith('Input.')) {
       dispatched = true
       inputEvents += 1
+      if (method === 'Input.dispatchKeyEvent') keyEvents += 1
       if (inputAckHangsFrom && inputEvents >= inputAckHangsFrom) return new Promise<never>(() => {})
     }
     if (rendererHangsAfterDispatch && dispatched && RENDERER_BOUND.has(method)) {
@@ -390,8 +401,10 @@ function installCdpMock(opts: MockOptions = {}) {
         return { result: { value: selectMatches ? selectPosition : null } }
       }
       if (fn.includes('atob')) return { result: { value: { ok: true, mode: 'file-input' } } }
-      if (fn.includes('this.checked') && fn.includes('return')) return { result: { value: value } }
-      if (fn.includes('this.value !== undefined')) return { result: { value } }
+      if (fn.includes('this.checked') && fn.includes('return')) {
+        return { result: { value: currentValue() } }
+      }
+      if (fn.includes('this.value !== undefined')) return { result: { value: currentValue() } }
       return { result: { value: undefined } }
     }
     if (method === 'Accessibility.getPartialAXTree') {
@@ -2392,26 +2405,136 @@ describe('execAct target resolution', () => {
     expect(typedAt, 'keystrokes must follow the focus, not precede it').toBeGreaterThan(focusAt)
   })
 
-  it('refuses to check a box whose click point is covered, rather than forcing the property', async () => {
-    // Forcing `.checked` on an intercepted element sets the property without
-    // the page's own change handler running, so the agent sees success while
-    // the state the site actually reads never moved. `click` already refuses
-    // here; check must not be the soft path around that refusal.
-    const mock = installCdpMock({ hit: { hit: false, blocker: 'div.cookie-banner' }, value: null })
-    setRefs(TAB, new Map([['e1', fpRef(77)]]), TAB_URL)
-
-    const result = await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
-
-    expect(result.ok).toBe(false)
-    expect(result.error).toMatch(/covered by div\.cookie-banner/)
-    const forced = mock.mock.calls.some(
+  const forcedChecked = (mock: ReturnType<typeof installCdpMock>) =>
+    mock.mock.calls.some(
       (c) =>
         c[1] === 'Runtime.callFunctionOn' &&
         String((c[2] as { functionDeclaration?: string }).functionDeclaration ?? '').includes(
           'this.checked =',
         ),
     )
-    expect(forced, 'must not fall back to forcing the property').toBe(false)
+  const keyEventsOf = (mock: ReturnType<typeof installCdpMock>) =>
+    mock.mock.calls.filter((c) => c[1] === 'Input.dispatchKeyEvent')
+
+  it('toggles a covered checkbox by keyboard instead of refusing (#621)', async () => {
+    // The standard styled checkbox: a real input with a SIBLING div drawn
+    // over it. The hit test accepts only self, descendant or ancestor, so
+    // the sibling reads as a cover, and check used to refuse with a copy
+    // whose exits (a coordinate click, the cover's own ref) do not exist
+    // inside a frame. A person tabs to it and presses Space; so does this.
+    const mock = installCdpMock({
+      hit: { hit: false, blocker: 'div.labelCss-170' },
+      value: 'false',
+      valueAfterKey: 'true',
+    })
+    setRefs(TAB, new Map([['e1', fpRef(77)]]), TAB_URL)
+
+    const result = await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+
+    expect(result.ok).toBe(true)
+    const data = result.data as Record<string, unknown>
+    expect(data.keyboard_fallback).toBe(true)
+    expect(data.intercepted_by).toBe('div.labelCss-170')
+    expect(data.input).toBe('trusted')
+    const methods = methodsOf(mock)
+    const focusAt = methods.indexOf('DOM.focus')
+    const keyAt = methods.indexOf('Input.dispatchKeyEvent')
+    expect(focusAt, 'the control itself is focused').toBeGreaterThanOrEqual(0)
+    expect(keyAt, 'the key follows the focus').toBeGreaterThan(focusAt)
+    const keys = keyEventsOf(mock).map((c) => c[2] as { type?: string; code?: string })
+    expect(keys.map((k) => k.code)).toEqual(['Space', 'Space'])
+    expect(keys[0].type).toBe('keyDown')
+    // Nothing went through the covered point, and nothing was forced.
+    expect(methods).not.toContain('Input.dispatchMouseEvent')
+    expect(forcedChecked(mock)).toBe(false)
+  })
+
+  it('unchecks a covered checkbox by keyboard too (#621)', async () => {
+    const mock = installCdpMock({
+      hit: { hit: false, blocker: 'span.styled-box' },
+      value: 'true',
+      valueAfterKey: 'false',
+    })
+    setRefs(TAB, new Map([['e1', fpRef(77)]]), TAB_URL)
+
+    const result = await execAct({ tab_id: TAB, action: 'uncheck', ref: '@e1' })
+
+    expect(result.ok).toBe(true)
+    expect((result.data as Record<string, unknown>).keyboard_fallback).toBe(true)
+    expect(keyEventsOf(mock)).toHaveLength(2)
+  })
+
+  it('sends no key to a covered checkbox that is already in the state asked for', async () => {
+    const mock = installCdpMock({ hit: { hit: false, blocker: 'span.styled-box' }, value: 'true' })
+    setRefs(TAB, new Map([['e1', fpRef(77)]]), TAB_URL)
+
+    const result = await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+
+    expect(result.ok).toBe(true)
+    expect(keyEventsOf(mock)).toHaveLength(0)
+    expect((result.data as Record<string, unknown>).keyboard_fallback).toBeUndefined()
+  })
+
+  it('refuses a covered check the keyboard did not change, rather than forcing the property', async () => {
+    // Forcing `.checked` on an intercepted element sets the property without
+    // the page's own change handler running, so the agent sees success while
+    // the state the site actually reads never moved. `click` already refuses
+    // here; check must not be the soft path around that refusal. The
+    // keyboard attempt is a real user gesture; when it does not take, the
+    // answer is still a refusal that says what was tried.
+    const mock = installCdpMock({ hit: { hit: false, blocker: 'div.cookie-banner' }, value: 'false' })
+    setRefs(TAB, new Map([['e1', fpRef(77)]]), TAB_URL)
+
+    const result = await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+
+    expect(result.ok).toBe(false)
+    expect(result.error).toMatch(/covered by div\.cookie-banner/)
+    expect(result.error).toMatch(/Space/)
+    expect(result.error).toMatch(/did not change/)
+    const data = result.data as Record<string, unknown>
+    expect(data.keyboard_tried).toBe('unchanged')
+    // A key DID reach the page: the payload must not claim nothing was sent.
+    expect(data.input).toBe('trusted')
+    expect(forcedChecked(mock), 'must not fall back to forcing the property').toBe(false)
+  })
+
+  it('refuses a covered check whose control will not take focus, and sends it no key', async () => {
+    // Focus landing somewhere else (an inert subtree, a focus trap in a
+    // modal) would aim the Space at whatever DID take it: a submit button,
+    // say. No key goes anywhere unless the control itself holds focus.
+    for (const opts of [{ focusLanded: false }, { domFocusThrows: 'Element is not focusable' }]) {
+      const mock = installCdpMock({
+        hit: { hit: false, blocker: 'div.modal-backdrop' },
+        value: 'false',
+        valueAfterKey: 'true',
+        ...opts,
+      })
+      setRefs(TAB, new Map([['e1', fpRef(77)]]), TAB_URL)
+
+      const result = await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+
+      expect(result.ok).toBe(false)
+      expect(keyEventsOf(mock), 'no key without focus on the control').toHaveLength(0)
+      expect(result.error).toMatch(/covered by div\.modal-backdrop/)
+      expect(result.error).toMatch(/would not take focus/)
+      const data = result.data as Record<string, unknown>
+      expect(data.keyboard_tried).toBe('unfocusable')
+      expect(data.input).toBe('none')
+      expect(forcedChecked(mock)).toBe(false)
+    }
+  })
+
+  it('names only exits that exist when a covered check has no coordinate to teach (#621)', () => {
+    // Inside a frame a coordinate cannot reach the control, a static
+    // covering div mints no ref, and check takes no coordinate: the old copy
+    // named all three. What is left is the keyboard, from a neighbour.
+    const error = __test.coveredPointError('check', '@e9', 'div.labelCss-170', null, 'unchanged')
+
+    expect(error).not.toMatch(/by its own @ref/)
+    expect(error).not.toMatch(/coordinate=\[/)
+    expect(error).toMatch(/action="key"/)
+    expect(error).toMatch(/Tab/)
+    expect(error).toMatch(/Space/)
   })
 
   it('teaches check/uncheck an exit they can actually take: a coordinate CLICK, not a coordinate check', async () => {
@@ -3949,6 +4072,28 @@ describe('actionability gates', () => {
     await new Promise((r) => setTimeout(r, 0))
     const got = await chrome.storage.session.get(`nymViewport:${TAB}`)
     expect(got[`nymViewport:${TAB}`]).toBeUndefined()
+  })
+
+  it('keeps the stamp when a covered check is toggled by keyboard: no coordinate was taught (#621)', async () => {
+    // The stamp gates the NEXT coordinate act against a viewport that moved.
+    // Clearing it is right only when this result hands over a point from
+    // live geometry; a keyboard toggle hands over none.
+    await chrome.storage.session.set({
+      [`nymViewport:${TAB}`]: { width: 1280, height: 1271 },
+    })
+    setRefs(TAB, new Map([['e1', fpRef(77)]]), TAB_URL)
+    installCdpMock({
+      hit: { hit: false, blocker: 'span.styled-box' },
+      value: 'false',
+      valueAfterKey: 'true',
+    })
+
+    const result = await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+
+    expect(result.ok).toBe(true)
+    await new Promise((r) => setTimeout(r, 0))
+    const got = await chrome.storage.session.get(`nymViewport:${TAB}`)
+    expect(got[`nymViewport:${TAB}`]).toEqual({ width: 1280, height: 1271 })
   })
 
   it('refuses when an ANCESTOR is what the click would hit, which the hit test calls a hit', async () => {

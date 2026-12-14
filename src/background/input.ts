@@ -570,6 +570,20 @@ export const FOCUS_LANDED_FN = `function(){
   return a === this || this.contains(a) || a.contains(this);
 }`
 
+/** In-page body of `holdsFocus`: is focus on EXACTLY this element? Stricter
+ *  than `FOCUS_LANDED_FN` on purpose: a key sent after this check activates
+ *  whatever holds focus, so a wrapper or a descendant holding it is a miss. */
+export const HOLDS_FOCUS_FN = `function(){
+  const root = typeof this.getRootNode === 'function' ? this.getRootNode() : document;
+  const a = (root && root.activeElement) || document.activeElement;
+  return a === this;
+}`
+
+/** Does this element itself hold focus (not something around or inside it)? */
+export async function holdsFocus(target: Cdp, objectId: string): Promise<boolean> {
+  return (await callOn<boolean>(target, objectId, HOLDS_FOCUS_FN)) === true
+}
+
 /**
  * The outcome check behind a clicked-through covered click: editors route a
  * click on their render surface to their real input themselves (CM5 focuses

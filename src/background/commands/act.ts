@@ -38,6 +38,7 @@ import {
   elementGeometry,
   focusElement,
   focusLandedIn,
+  holdsFocus,
   HIT_TEST_FN,
   hitTest,
   InputBudgetExhausted,
@@ -1146,15 +1147,40 @@ function fileChooserInterceptedError(action: ActionName, target: string | null):
  * act dispatches on the root session, which was measured (2026-08-15, live)
  * never to reach OOPIF content, so handing over a coordinate there would
  * teach a guaranteed no-op. The frame exit is the covering element's own ref.
+ *
+ * `keyboard` is set for check/uncheck only (#621): those verbs try keyboard
+ * activation before refusing, so the copy says what was tried and how it
+ * ended. With no point to teach, their remaining exit is the keyboard from a
+ * neighbouring control. The old copy sent them to the cover's own ref, but
+ * the cover of a styled checkbox is a static div that mints none, check
+ * takes no coordinate, and a coordinate cannot reach the frame: three exits
+ * named, none real (Entra's "Account enabled", harness report 11).
  */
 function coveredPointError(
   action: ActionName,
   target: string | null,
   blocker: string | undefined,
   point: { x: number; y: number } | null,
+  keyboard?: KeyboardToggle,
 ): string {
+  const tried =
+    keyboard === 'unfocusable'
+      ? ' Keyboard activation was tried first (focus the control, press Space), but ' +
+        'the control would not take focus, so no key was sent and nothing changed.'
+      : keyboard === 'unchanged'
+        ? ' Keyboard activation was tried first: the control took focus and a Space ' +
+          'key was sent to it, but its state did not change. Nothing was forced.'
+        : ''
   let override: string
-  if (!point) {
+  if (!point && keyboard) {
+    override =
+      'a coordinate cannot reach it here, so re-read the page and, if the covering ' +
+      "element or the control's label has an @ref of its own, click that; otherwise " +
+      'reach the control the way a keyboard user does: action="key" with value "Tab" ' +
+      'on the @ref of the field just before it (repeat "Tab" with no ref until a ' +
+      're-read shows the control [focused]), then action="key" with value "Space" ' +
+      'and no ref, and re-read to confirm its state changed'
+  } else if (!point) {
     override =
       're-read the page and target the covering element by its own @ref ' +
       '(coordinate clicks cannot reach inside a cross-origin frame)'
@@ -1177,8 +1203,50 @@ function coveredPointError(
     'banner, modal, sticky header), dismiss it or scroll it out of the way ' +
     "and retry. If it looks like part of the target's own widget (a styled " +
     `control, an editor surface), the covering element is what a person ` +
-    `would click: ${override}.`
+    `would click: ${override}.${tried}`
   )
+}
+
+/** How a covered check/uncheck's keyboard attempt ended (#621). */
+type KeyboardToggle = 'changed' | 'unchanged' | 'unfocusable'
+
+/**
+ * Toggle a checkbox or radio the way a keyboard user does: focus it, press
+ * Space (#621). The route for a control whose click point is covered by a
+ * SIBLING (the standard styled checkbox: a real input under a drawn div),
+ * which the hit test cannot tell from a genuine overlay.
+ *
+ * The key goes in only when the control ITSELF holds focus. Focus that
+ * landed elsewhere (an inert subtree, a modal's focus trap) would aim the
+ * Space at whatever did take it, and a Space on a focused submit button is a
+ * submit. The state read-back is the verdict; nothing is ever forced here,
+ * for the reason the covered refusal exists: a forced property skips the
+ * page's own handlers.
+ */
+async function keyboardToggle(
+  session: Cdp,
+  objectId: string,
+  want: boolean,
+): Promise<KeyboardToggle> {
+  try {
+    await focusElement(session, objectId)
+  } catch {
+    return 'unfocusable'
+  }
+  let focused = false
+  try {
+    focused = await holdsFocus(session, objectId)
+  } catch {
+    focused = false
+  }
+  if (!focused) return 'unfocusable'
+  // No modifiers, whatever the act carried: a chord presses the key without
+  // entering its character, and it is the character that toggles.
+  await dispatchKey(session, 'Space')
+  // Deadlined like the click path's read-back, and for its reason: a key
+  // that raises a dialog suspends the renderer this read would queue behind.
+  const now = await ackWithinDeadline(readValue(session, objectId))
+  return now === String(want) ? 'changed' : 'unchanged'
 }
 
 /**
@@ -4145,8 +4213,11 @@ export async function execAct(args: unknown, ctx?: ExecContext): Promise<Command
               // and hands over the same deliberate-click coordinate (a
               // styled checkbox's own label is the everyday case).
               // #191: taught point = live geometry; see the click family.
-              if (teachPoint) dropViewportStamp(tabId)
+              // Dropped only on the exits that TEACH the point: a keyboard
+              // toggle that works hands over no coordinate, so the stamp
+              // (and the viewport gate it feeds) stays as it was.
               if (peMiss) {
+                if (teachPoint) dropViewportStamp(tabId)
                 return {
                   ok: false,
                   status: 'error',
@@ -4164,20 +4235,33 @@ export async function execAct(args: unknown, ctx?: ExecContext): Promise<Command
                   },
                 }
               }
-              // Checkboxes are not text entry, so no click-through here; the
-              // styled-checkbox pattern (hidden input behind a styled span)
-              // exits via the taught coordinate click instead, and the state
-              // read that follows any check verifies the outcome.
+              // #621: covered is not the end for a checkbox. The standard
+              // styled checkbox is a real input under a SIBLING div, which
+              // the hit test reads as a cover, and inside a frame none of
+              // the refusal's exits exist. A person tabs to it and presses
+              // Space; try that before refusing. Never the force path: that
+              // one skips the page's handlers, which is why covered refuses.
+              const toggled = await keyboardToggle(elementSession, objectId, want)
+              if (toggled === 'changed') {
+                inputMode = 'trusted'
+                extra.keyboard_fallback = true
+                extra.intercepted_by = ht.blocker ?? null
+                break
+              }
+              if (teachPoint) dropViewportStamp(tabId)
               return {
                 ok: false,
                 status: 'error',
-                error: coveredPointError(a.action, target, ht.blocker, teachPoint),
+                error: coveredPointError(a.action, target, ht.blocker, teachPoint, toggled),
                 data: {
                   ...selectorFacts,
                   intercepted_by: ht.blocker ?? null,
                   ...(teachPoint
                     ? { click_point: [Math.round(teachPoint.x), Math.round(teachPoint.y)] }
                     : {}),
+                  keyboard_tried: toggled,
+                  // A Space did reach the page in the unchanged case.
+                  input: toggled === 'unchanged' ? 'trusted' : 'none',
                 },
               }
             }
@@ -5068,6 +5152,7 @@ async function viewportCentre(tabId: number, deadline: number | null = null): Pr
 }
 
 export const __test = {
+  coveredPointError,
   resolveTarget,
   performWait,
   buildVerification,

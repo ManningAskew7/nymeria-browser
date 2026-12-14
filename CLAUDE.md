@@ -562,6 +562,23 @@ rosters and refusals can tell the two kinds apart. Consequences:
   clickable" note. Keep that count structured; the backend must never
   derive it from tree text, which is page content and could forge a
   ref-shaped line into the region outside the fence.
+- A COVERED `check`/`uncheck` goes in by KEYBOARD (#621, v0.36.0;
+  `keyboardToggle` in act.ts): the hit test accepts self, descendant or
+  ancestor, so a styled checkbox's SIBLING overlay reads as a cover, and the
+  old refusal named exits that do not exist inside a frame (the cover's own
+  ref on a static div, a coordinate the verb does not take). Now the control
+  is focused and sent a trusted Space; the state read-back is the verdict and
+  the result carries `keyboard_fallback: true` plus `intercepted_by`. Traps:
+  the key goes in ONLY when the control itself holds focus (`holdsFocus`,
+  strict equality, unlike `focusLandedIn`: a Space aimed at whatever a focus
+  trap handed focus to can be a submit); nothing is ever forced on this
+  branch (a forced property skips the page's handlers, which is the reason
+  covered refuses at all); a failed attempt reports `keyboard_tried`
+  (`unfocusable` or `unchanged`) and `input: "trusted"` only when a key
+  really went in; the viewport stamp is dropped only on exits that TEACH a
+  coordinate, so a keyboard success leaves it standing. `readValue` knows
+  native checkboxes and radios only: an ARIA checkbox on a div still takes
+  the refusal.
 - A FIXED PAUSE is `action: "wait"` with `hold_ms` (#620, v0.35.0), capped
   at 10 s (`MAX_HOLD_MS`; `batch.ts` hand-copies it as `HOLD_CAP_MS`). A
   bare wait is a settle and returns at the first quiet moment, so before
