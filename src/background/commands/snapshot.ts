@@ -9,6 +9,7 @@ import {
   type LocalFrame,
   type LocalFrameTree,
 } from '../debuggerSession'
+import { propTristate, propValue, type AXProperty, type AXValue } from '../axProps'
 import { DOC_STATUS_EXPRESSION, httpStatusField } from '../docStatus'
 import { commitSeq } from '../navWatch'
 import { SELECTOR_IDENTITY_SNIPPET } from '../selectorIdentity'
@@ -37,16 +38,6 @@ interface SnapshotArgs {
   /** Re-root the tree at a previously minted ref, e.g. "@e12". */
   scope_ref?: string
   scope_selector?: string
-}
-
-interface AXValue {
-  type?: string
-  value?: unknown
-}
-
-interface AXProperty {
-  name?: string
-  value?: AXValue
 }
 
 interface AXNode {
@@ -194,32 +185,6 @@ function renderName(node: AXNode): string {
 function renderValue(node: AXNode): string {
   const value = strVal(node.value).trim()
   return value ? ` value="${escapeQuoted(cutText(value, 200))}"` : ''
-}
-
-/** One property's raw value, or undefined when the node does not carry it. */
-function propValue(props: AXProperty[] | undefined, name: string): unknown {
-  if (!props) return undefined
-  for (const p of props) if (p.name === name) return p.value?.value
-  return undefined
-}
-
-/**
- * A tristate property (`checked`, `pressed`). CDP sends these as the STRINGS
- * "true" / "false" / "mixed", never as booleans, which is why `propBool`
- * cannot read them: it rendered nothing for exactly the ticked-checkbox case
- * (#617). A boolean is accepted too, so a Chrome that changes its mind does
- * not silently blank the marker again. `undefined` means the node does not
- * carry the property at all, which is a different fact from "false".
- */
-function propTristate(
-  props: AXProperty[] | undefined,
-  name: string,
-): 'true' | 'false' | 'mixed' | undefined {
-  const v = propValue(props, name)
-  if (v === true || v === 'true') return 'true'
-  if (v === false || v === 'false') return 'false'
-  if (v === 'mixed') return 'mixed'
-  return undefined
 }
 
 /**

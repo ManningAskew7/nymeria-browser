@@ -86,11 +86,11 @@ function installCdpMock(opts: MockOpts = {}) {
         if (fn.includes('elementFromPoint')) {
           return { result: { value: box ? { hit: false, blocker: box.blocker } : { hit: true } } }
         }
-        if (box && fn.includes("t === 'checkbox'")) return { result: { value: true } }
-        if (box && fn.includes('activeElement')) return { result: { value: true } }
-        if (box && fn.includes('this.checked')) {
-          return { result: { value: keySent ? box.after : box.before } }
+        if (box && fn.includes('this.indeterminate')) {
+          return { result: { value: { radio: false, state: keySent ? box.after : box.before } } }
         }
+        if (box && fn.includes('this.tabIndex')) return { result: { value: true } }
+        if (box && fn.includes('activeElement')) return { result: { value: true } }
         if (fn.includes('isConnected')) return { result: { value: true } }
         return { result: { value: undefined } }
       }
@@ -1806,6 +1806,69 @@ describe('same-process frame refs (reads-honesty pass)', () => {
       1,
     )
   }
+
+  it('teaches a covered click its coordinate in a frame of the top document, and none in a frame nested behind a cross-origin one (#708)', async () => {
+    // Both targets live in a same-process frame, so both dispatch at a
+    // quad-derived point. The difference is WHOSE space that point is in:
+    // the root session's for a frame of the top document (a bare coordinate
+    // act lands there), the cross-origin frame's own for a frame nested
+    // inside it (the root session would click somewhere else on the page).
+    const covered = { blocker: 'div.banner', before: 'false', after: 'false' }
+
+    installCdpMock({ coveredCheckbox: covered })
+    overrideSameProcess()
+    localRef()
+    const top = await execAct({ tab_id: TAB, action: 'click', ref: '@e1' })
+    expect(top.ok).toBe(false)
+    expect((top.data as { click_point?: number[] }).click_point).toEqual([280, 350])
+    expect(String(top.error)).toMatch(/coordinate=\[280, 350\]/)
+
+    resetRefs()
+    resetDebugger()
+    resetWorlds()
+    installCdpMock({ coveredCheckbox: covered })
+    const send = chrome.debugger.sendCommand as unknown as ReturnType<typeof vi.fn>
+    const original = send.getMockImplementation() as (...a: unknown[]) => Promise<unknown>
+    send.mockImplementation(async (...args: unknown[]) => {
+      const target = args[0] as { sessionId?: string }
+      const method = args[1]
+      const params = (args[2] ?? {}) as Record<string, unknown>
+      // The nested frame is listed by the CROSS-ORIGIN frame's own tree.
+      if (method === 'Page.getFrameTree' && target.sessionId === FRAME_SESSION) {
+        return {
+          frameTree: {
+            frame: { id: 'frame-child' },
+            childFrames: [{ frame: { id: 'NESTED-1', url: 'https://pay.example/inner' } }],
+          },
+        }
+      }
+      if (method === 'Page.createIsolatedWorld' && params.frameId === 'NESTED-1') {
+        return { executionContextId: 56 }
+      }
+      if (method === 'DOM.getContentQuads') {
+        return { quads: [[230, 340, 330, 340, 330, 360, 230, 360]] }
+      }
+      return original(...args)
+    })
+    await attachFrame()
+    localRef({ frameTargetId: 'NESTED-1', frameUrl: 'https://pay.example/inner' })
+
+    const nested = await execAct({ tab_id: TAB, action: 'click', ref: '@e1' })
+
+    expect(nested.ok).toBe(false)
+    expect(String(nested.error)).toMatch(/covered by div\.banner/)
+    expect('click_point' in (nested.data as object)).toBe(false)
+    expect(String(nested.error)).not.toMatch(/coordinate=\[/)
+    // It really was the nested shape: the hit test ran on the cross-origin
+    // frame's session, addressed by the nested frame's world.
+    const hitTests = send.mock.calls.filter(
+      (c) =>
+        c[1] === 'Runtime.callFunctionOn' &&
+        String((c[2] as { functionDeclaration?: string }).functionDeclaration).includes('elementFromPoint'),
+    )
+    expect(hitTests.length).toBeGreaterThan(0)
+    expect((hitTests[0][0] as { sessionId?: string }).sessionId).toBe(FRAME_SESSION)
+  })
 
   it("resolves in the frame's OWN isolated world and dispatches at page coordinates on the root session", async () => {
     const cdp = installCdpMock()

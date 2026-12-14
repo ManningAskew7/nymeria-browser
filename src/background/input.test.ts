@@ -10,7 +10,8 @@ import {
   insertText,
   clearWheelAckLatchForTab,
   modifierMask,
-  NATIVE_CHECKABLE_FN,
+  NATIVE_CHECK_STATE_FN,
+  TAB_REACHABLE_FN,
   resetWheelAckLatchForTests,
   SELECTOR_FACTS_FN,
   TEXT_ENTRY_FN,
@@ -801,22 +802,56 @@ describe('holds focus (executed in-page fn, #621)', () => {
   })
 })
 
-describe('native checkable (executed in-page fn, #621)', () => {
-  const checkable = pageFn<boolean>(NATIVE_CHECKABLE_FN)
+describe('native check state (executed in-page fn, #706)', () => {
+  const state = pageFn<{ radio: boolean; state: string } | null>(NATIVE_CHECK_STATE_FN)
 
-  it('is true for a checkbox or radio input and nothing else', () => {
+  it('reads a checkbox or radio input, and answers null for anything else', () => {
     document.body.innerHTML =
-      '<input type="checkbox" id="c"><input type="radio" id="r"><input type="text" id="t">' +
-      '<div role="checkbox" id="aria" tabindex="0"></div><button role="switch" id="sw"></button>'
+      '<input type="checkbox" id="c" checked><input type="checkbox" id="off">' +
+      '<input type="radio" id="r" checked><input type="text" id="t">' +
+      '<div role="checkbox" id="aria" tabindex="0" aria-checked="true"></div>' +
+      '<button role="switch" id="sw" aria-checked="true"></button>'
     const el = (id: string) => document.getElementById(id) as Element
 
-    expect(checkable.call(el('c'))).toBe(true)
-    expect(checkable.call(el('r'))).toBe(true)
-    expect(checkable.call(el('t'))).toBe(false)
-    // These toggle on Space but keep their state in aria-checked, which the
-    // read-back does not read: they must not get the keyboard attempt.
-    expect(checkable.call(el('aria'))).toBe(false)
-    expect(checkable.call(el('sw'))).toBe(false)
+    expect(state.call(el('c'))).toEqual({ radio: false, state: 'true' })
+    expect(state.call(el('off'))).toEqual({ radio: false, state: 'false' })
+    expect(state.call(el('r'))).toEqual({ radio: true, state: 'true' })
+    expect(state.call(el('t'))).toBeNull()
+    // Their state is the browser's accessibility reading, not a property.
+    expect(state.call(el('aria'))).toBeNull()
+    expect(state.call(el('sw'))).toBeNull()
+  })
+
+  it('reads an indeterminate checkbox as mixed, whatever its checked property says', () => {
+    // The page read shows `[checked=mixed]` here; a verb that read
+    // `checked` alone called a mixed box "already checked" and sent nothing.
+    document.body.innerHTML = '<input type="checkbox" id="a" checked><input type="checkbox" id="b">'
+    const a = document.getElementById('a') as HTMLInputElement
+    const b = document.getElementById('b') as HTMLInputElement
+    a.indeterminate = true
+    b.indeterminate = true
+
+    expect(state.call(a)).toEqual({ radio: false, state: 'mixed' })
+    expect(state.call(b)).toEqual({ radio: false, state: 'mixed' })
+  })
+})
+
+describe('tab reachable (executed in-page fn, #707)', () => {
+  const reachable = pageFn<boolean>(TAB_REACHABLE_FN)
+
+  it('is true only for what a Tab press can land on', () => {
+    document.body.innerHTML =
+      '<input type="checkbox" id="c"><input type="checkbox" id="out" tabindex="-1">' +
+      '<div role="checkbox" id="aria" tabindex="0"></div><div role="checkbox" id="bare"></div>' +
+      '<button id="b"></button>'
+    const el = (id: string) => document.getElementById(id) as Element
+
+    expect(reachable.call(el('c'))).toBe(true)
+    expect(reachable.call(el('aria'))).toBe(true)
+    expect(reachable.call(el('b'))).toBe(true)
+    // `DOM.focus` would focus both of these; no keyboard user reaches them.
+    expect(reachable.call(el('out'))).toBe(false)
+    expect(reachable.call(el('bare'))).toBe(false)
   })
 })
 

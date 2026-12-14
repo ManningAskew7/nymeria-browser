@@ -574,24 +574,54 @@ export const FOCUS_LANDED_FN = `function(){
  *  than `FOCUS_LANDED_FN` on purpose: a key sent after this check activates
  *  whatever holds focus, so a wrapper or a light-DOM descendant holding it
  *  is a miss. (A shadow HOST whose focus sits inside its own shadow root
- *  still answers true: its root reports the host as active. Not reachable
- *  from the one caller, which only asks about native inputs.) */
+ *  still answers true: its root reports the host as active. That is the
+ *  right answer for a custom-element checkbox, whose host is what takes the
+ *  key.) */
 export const HOLDS_FOCUS_FN = `function(){
   const root = typeof this.getRootNode === 'function' ? this.getRootNode() : document;
   const a = (root && root.activeElement) || document.activeElement;
   return a === this;
 }`
 
-/** In-page body of `nativeCheckable`: a real checkbox or radio input, the
- *  only controls whose state the act layer can read back (`this.checked`). */
-export const NATIVE_CHECKABLE_FN = `function(){
+/** In-page body of `nativeCheckState`: null unless this is a real checkbox
+ *  or radio input; otherwise which of the two, and how it stands. An
+ *  `indeterminate` checkbox reads `mixed`, as the page read shows it
+ *  (`[checked=mixed]`), whatever its underlying `checked` says. */
+export const NATIVE_CHECK_STATE_FN = `function(){
+  if (this.tagName !== 'INPUT') return null;
   const t = typeof this.type === 'string' ? this.type.toLowerCase() : '';
-  return this.tagName === 'INPUT' && (t === 'checkbox' || t === 'radio');
+  if (t !== 'checkbox' && t !== 'radio') return null;
+  const mixed = t === 'checkbox' && this.indeterminate === true;
+  return { radio: t === 'radio', state: mixed ? 'mixed' : String(this.checked === true) };
 }`
 
-/** Is this a native checkbox or radio input? */
-export async function nativeCheckable(target: Cdp, objectId: string): Promise<boolean> {
-  return (await callOn<boolean>(target, objectId, NATIVE_CHECKABLE_FN)) === true
+export interface NativeCheckState {
+  radio: boolean
+  state: 'true' | 'false' | 'mixed'
+}
+
+/** A native checkbox or radio input's state, or null for anything else. */
+export async function nativeCheckState(
+  target: Cdp,
+  objectId: string,
+): Promise<NativeCheckState | null> {
+  const v = await callOn<NativeCheckState | null>(target, objectId, NATIVE_CHECK_STATE_FN)
+  if (!v || typeof v !== 'object') return null
+  const state = v.state
+  if (state !== 'true' && state !== 'false' && state !== 'mixed') return null
+  return { radio: v.radio === true, state }
+}
+
+/** In-page body of `tabReachable`: is this element in the keyboard tab
+ *  order? `DOM.focus` will focus a `tabindex="-1"` element that no Tab press
+ *  reaches, and the keyboard route exists to do what a keyboard user can. */
+export const TAB_REACHABLE_FN = `function(){
+  return typeof this.tabIndex === 'number' && this.tabIndex >= 0;
+}`
+
+/** Could a keyboard user Tab to this element? */
+export async function tabReachable(target: Cdp, objectId: string): Promise<boolean> {
+  return (await callOn<boolean>(target, objectId, TAB_REACHABLE_FN)) === true
 }
 
 /** Does this element itself hold focus (not something around or inside it)? */

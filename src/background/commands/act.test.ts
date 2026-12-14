@@ -194,6 +194,23 @@ interface MockOptions {
   domFocusThrows?: string
   /** false models a target that is not a native checkbox or radio (#621). */
   nativeCheckable?: boolean
+  /** true models a native RADIO input (#706). */
+  nativeRadio?: boolean
+  /** true models a native checkbox that is indeterminate until input goes in. */
+  nativeIndeterminate?: boolean
+  /** false models an element out of the keyboard tab order (#707). */
+  tabReachable?: boolean
+  /** The accessibility role of a non-native control's state node. */
+  axStateRole?: string
+  /** `checked` by the number of mouse presses so far: a three-state control. */
+  axCheckedByPresses?: string[]
+  /** true: the control reports NO state once input has gone in (a menu item
+   *  whose menu closed, a control the page replaced). */
+  axGoneAfterInput?: boolean
+  /** Thrown by the native state read before any input: a read that failed. */
+  stateReadThrows?: string
+  /** The element's rect once a KEY has gone in: a page the Space scrolled. */
+  geometryAfterKey?: { x: number; y: number; w: number; h: number }
   /** The `checked` / `pressed` reading the accessibility tree gives a
    *  non-native control (#706). Unset on both means it reports no state. */
   axChecked?: string
@@ -307,6 +324,7 @@ function installCdpMock(opts: MockOptions = {}) {
   let keyEvents = 0
   let pointProbeCalls = 0
   let axStateReadsAfterInput = 0
+  let mousePresses = 0
   const currentValue = () =>
     keyEvents > 0 && 'valueAfterKey' in opts ? (opts.valueAfterKey ?? null) : value
 
@@ -332,6 +350,7 @@ function installCdpMock(opts: MockOptions = {}) {
       dispatched = true
       inputEvents += 1
       if (method === 'Input.dispatchKeyEvent') keyEvents += 1
+      if (method === 'Input.dispatchMouseEvent' && params.type === 'mousePressed') mousePresses += 1
       if (inputAckHangsFrom && inputEvents >= inputAckHangsFrom) return new Promise<never>(() => {})
     }
     if (rendererHangsAfterDispatch && dispatched && RENDERER_BOUND.has(method)) {
@@ -403,11 +422,28 @@ function installCdpMock(opts: MockOptions = {}) {
         return { result: { value: scrollBase } }
       }
       if (fn.includes('getBoundingClientRect')) {
-        return { result: { value: geometry } }
+        return { result: { value: keyEvents > 0 && opts.geometryAfterKey ? opts.geometryAfterKey : geometry } }
       }
       if (fn.includes('const isFile =')) return { result: { value: isFileInput } }
       if (fn.includes('isContentEditable')) return { result: { value: textEntry } }
-      if (fn.includes("t === 'checkbox'")) return { result: { value: nativeCheckable } }
+      // The native state read (#706). Matched on `indeterminate`, unique
+      // to it, and BEFORE the generic `this.checked` value read below.
+      if (fn.includes('this.indeterminate') && fn.includes('radio:')) {
+        if (opts.stateReadThrows) throw new Error(opts.stateReadThrows)
+        if (!nativeCheckable) return { result: { value: null } }
+        const v = currentValue()
+        // A value the test set to null AFTER a key models a read that failed.
+        if (v === null && keyEvents > 0 && 'valueAfterKey' in opts) {
+          throw new Error('Cannot find context with specified id')
+        }
+        const mixed = opts.nativeIndeterminate === true && inputEvents === 0
+        return {
+          result: {
+            value: { radio: opts.nativeRadio === true, state: mixed ? 'mixed' : v === 'true' ? 'true' : 'false' },
+          },
+        }
+      }
+      if (fn.includes('this.tabIndex')) return { result: { value: opts.tabReachable ?? true } }
       if (fn.includes('activeElement')) {
         if (focusReadThrows) throw new Error(focusReadThrows)
         const after = keyEvents > 0 && opts.focusAfterKey !== undefined
@@ -432,25 +468,36 @@ function installCdpMock(opts: MockOptions = {}) {
       return { result: { value: undefined } }
     }
     if (method === 'Accessibility.getPartialAXTree') {
-      // The STATE read asks by objectId (the fingerprint read asks by
-      // backendNodeId), which is how the lag below counts only state reads.
+      // The STATE read asks for exactly one node: by objectId, with no
+      // relatives (the fingerprint read asks by backendNodeId). Only that
+      // call shape is answered with a state, so a state read that asked for
+      // the wrong node, or for the whole neighbourhood, reads nothing here
+      // as it would misread in a browser.
+      const stateRead = typeof params.objectId === 'string' && params.fetchRelatives === false
       let checked = opts.axChecked
-      if (params.objectId !== undefined && inputEvents > 0 && opts.axCheckedAfterInput !== undefined) {
+      if (opts.axCheckedByPresses) {
+        checked = opts.axCheckedByPresses[Math.min(mousePresses, opts.axCheckedByPresses.length - 1)]
+      }
+      if (stateRead && inputEvents > 0 && opts.axCheckedAfterInput !== undefined) {
         axStateReadsAfterInput += 1
         if (axStateReadsAfterInput > (opts.axCheckedLagReads ?? 0)) checked = opts.axCheckedAfterInput
       }
-      const properties = [
-        ...(checked === undefined ? [] : [{ name: 'checked', value: { type: 'tristate', value: checked } }]),
-        ...(opts.axPressed === undefined
-          ? []
-          : [{ name: 'pressed', value: { type: 'tristate', value: opts.axPressed } }]),
-      ]
+      const properties = !stateRead || (opts.axGoneAfterInput === true && inputEvents > 0)
+        ? []
+        : [
+            ...(checked === undefined
+              ? []
+              : [{ name: 'checked', value: { type: 'tristate', value: checked } }]),
+            ...(opts.axPressed === undefined
+              ? []
+              : [{ name: 'pressed', value: { type: 'tristate', value: opts.axPressed } }]),
+          ]
       return {
         nodes: [
           {
             backendDOMNodeId: params.backendNodeId,
             ignored: axIgnored,
-            role: { value: axRole },
+            role: { value: stateRead && opts.axStateRole ? opts.axStateRole : axRole },
             name: { value: axName },
             properties,
           },
@@ -1033,6 +1080,37 @@ describe('verification payload', () => {
       committed = true
     }
   }
+
+  it('does not fail a check as "unchanged" when the page navigated with the click (#706 review)', async () => {
+    // A toggle whose handler navigates: the old document still reads the old
+    // state, because it is the old document. That reading is unverified,
+    // not evidence the control ignored the click.
+    vi.useFakeTimers()
+    try {
+      setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
+      installCdpMock({ nativeCheckable: false, axChecked: 'false' })
+      const nav = wireNav()
+      const flip = urlFlipsOnCommit('https://example.com/settings/saved')
+      nav.beforeNavigate({ tabId: TAB, url: 'https://example.com/settings/saved', frameId: 0 })
+      setTimeout(() => {
+        flip()
+        nav.committed({ tabId: TAB, url: 'https://example.com/settings/saved', frameId: 0 })
+      }, 30)
+
+      const pending = execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+      await vi.advanceTimersByTimeAsync(2_000)
+      const result = await pending
+
+      expect(result.ok).toBe(true)
+      const data = result.data as Record<string, unknown>
+      expect(data.navigated).toBe(true)
+      expect(data.state_unverified).toBe('navigated')
+      expect('state_unchanged' in data).toBe(false)
+      expect('checked' in data).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 
   it('reports a navigation whose commit lands after settle resolved on the old document', async () => {
     // Fake timers freeze Date.now(), so the pre-call beforeNavigate carries
@@ -2448,7 +2526,7 @@ describe('execAct target resolution', () => {
       (c) =>
         c[1] === 'Runtime.callFunctionOn' &&
         String((c[2] as { functionDeclaration?: string }).functionDeclaration ?? '').includes(
-          'this.checked =',
+          'this.checked = want',
         ),
     )
   const keyEventsOf = (mock: ReturnType<typeof installCdpMock>) =>
@@ -2474,6 +2552,7 @@ describe('execAct target resolution', () => {
     expect(data.keyboard_fallback).toBe(true)
     expect(data.intercepted_by).toBe('div.labelCss-170')
     expect(data.input).toBe('trusted')
+    expect('pointer_events_none' in data, 'covered is not pointer-events').toBe(false)
     const methods = methodsOf(mock)
     const focusAt = methods.indexOf('DOM.focus')
     const keyAt = methods.indexOf('Input.dispatchKeyEvent')
@@ -2542,7 +2621,6 @@ describe('execAct target resolution', () => {
     // say. No key goes anywhere unless the control itself holds focus.
     for (const opts of [
       { focusLanded: false },
-      { domFocusThrows: 'Element is not focusable' },
       { focusReadThrows: 'Cannot find context with specified id' },
     ]) {
       const mock = installCdpMock({
@@ -2558,13 +2636,47 @@ describe('execAct target resolution', () => {
       expect(result.ok).toBe(false)
       expect(keyEventsOf(mock), 'no key without focus on the control').toHaveLength(0)
       expect(result.error).toMatch(/covered by div\.modal-backdrop/)
-      expect(result.error).toMatch(/did not end up holding focus/)
+      expect(result.error).toMatch(/focus landed somewhere else/)
       expect(result.error).toMatch(/no key was sent/)
       const data = result.data as Record<string, unknown>
       expect(data.keyboard_tried).toBe('unfocusable')
       expect(data.input).toBe('none')
       expect(forcedChecked(mock)).toBe(false)
     }
+  })
+
+  it('tells a control that CANNOT take focus from one something else took focus from', async () => {
+    // The exits differ. "Dismiss the overlay holding focus" is a dead loop
+    // for a role=checkbox div with no tabindex, which is common now that
+    // custom controls get the keyboard attempt at all.
+    for (const opts of [
+      { domFocusThrows: 'Element is not focusable' },
+      // `DOM.focus` WOULD focus a tabindex="-1" element; no Tab press does.
+      { tabReachable: false },
+    ]) {
+      const mock = installCdpMock({
+        hit: { hit: false, blocker: 'div.cover' },
+        value: 'false',
+        valueAfterKey: 'true',
+        ...opts,
+      })
+      setRefs(TAB, new Map([['e1', fpRef(77)]]), TAB_URL)
+
+      const result = await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+
+      expect(result.ok).toBe(false)
+      expect(keyEventsOf(mock)).toHaveLength(0)
+      const data = result.data as Record<string, unknown>
+      expect(data.keyboard_tried).toBe('not_focusable')
+      expect(data.input).toBe('none')
+      expect(result.error).toMatch(/not in the keyboard tab order/)
+      expect(result.error).not.toMatch(/holding focus \(a dialog/)
+    }
+    // Out of the tab order: not even focused.
+    const mock = installCdpMock({ hit: { hit: false, blocker: 'div.cover' }, value: 'false', tabReachable: false })
+    setRefs(TAB, new Map([['e1', fpRef(77)]]), TAB_URL)
+    await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+    expect(methodsOf(mock)).not.toContain('DOM.focus')
   })
 
   it('toggles a covered ARIA checkbox by keyboard, judged by the state the browser reports (#706)', async () => {
@@ -2659,11 +2771,11 @@ describe('execAct target resolution', () => {
     const result = await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
 
     expect(result.ok).toBe(false)
-    expect(result.error).toMatch(/was sent, but @e1 still reads unchecked/)
+    expect(result.error).toMatch(/was sent, but @e1 reads unchecked afterwards/)
     expect(result.error).toMatch(/Nothing was forced/)
     const data = result.data as Record<string, unknown>
     expect(data.input).toBe('trusted')
-    expect(data.state_unchanged).toBe('false')
+    expect(data.state_unchanged).toBe(true)
     expect(data.checked).toBe('false')
     expect(forcedChecked(mock)).toBe(false)
   })
@@ -2695,6 +2807,160 @@ describe('execAct target resolution', () => {
     expect(inputEventTypes(mock)).toHaveLength(0)
   })
 
+  it('marks every check result as coming from a build that reads state (#706)', async () => {
+    // The backend reads this flag, not a result field, to tell this build
+    // from one that judged every target as a native input. It has to ride
+    // every exit: a success, each refusal, and a failure after input.
+    const cases: [MockOptions, string][] = [
+      [{ value: 'true' }, 'already in the asked state'],
+      [{ value: 'false' }, 'forced native'],
+      [{ nativeCheckable: false, axChecked: 'false', axCheckedAfterInput: 'true' }, 'aria success'],
+      [{ nativeCheckable: false, axChecked: 'false' }, 'aria unchanged'],
+      [{ nativeCheckable: false, value: 'x' }, 'no state'],
+      [{ hit: { hit: false, blocker: 'div.c' }, value: 'false' }, 'covered, keyboard unchanged'],
+      [{ nativeCheckable: false, axChecked: 'false', geometry: null }, 'no position'],
+    ]
+    for (const [opts, label] of cases) {
+      installCdpMock(opts)
+      setRefs(TAB, new Map([['e1', fpRef(77)]]), TAB_URL)
+      const result = await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+      expect((result.data as Record<string, unknown>).check_reads_state, label).toBe(true)
+    }
+    // And no other verb claims it.
+    installCdpMock({})
+    setRefs(TAB, new Map([['e1', fpRef(77)]]), TAB_URL)
+    const click = await execAct({ tab_id: TAB, action: 'click', ref: '@e1' })
+    expect('check_reads_state' in (click.data as object)).toBe(false)
+  })
+
+  it('refuses to uncheck a selected radio, native or ARIA, with nothing sent (#706 review)', async () => {
+    // No gesture unchecks a radio. The old code forced a native one off
+    // (its group left with nothing selected, the page's handlers unrun) and
+    // told the caller to press an ARIA one again.
+    for (const opts of [
+      { value: 'true', nativeRadio: true },
+      { nativeCheckable: false, axChecked: 'true', axStateRole: 'radio' },
+      { nativeCheckable: false, axChecked: 'true', axStateRole: 'menuitemradio' },
+    ] as MockOptions[]) {
+      const mock = installCdpMock(opts)
+      setRefs(TAB, new Map([['e1', fpRef(77)]]), TAB_URL)
+
+      const result = await execAct({ tab_id: TAB, action: 'uncheck', ref: '@e1' })
+
+      expect(result.ok).toBe(false)
+      expect(result.error).toMatch(/radio is not unchecked on its own/)
+      const data = result.data as Record<string, unknown>
+      expect(data.refused).toBe('radio_uncheck')
+      expect(data.input).toBe('none')
+      expect(inputEventTypes(mock)).toHaveLength(0)
+      expect(forcedChecked(mock)).toBe(false)
+    }
+    // An unselected radio is already "unchecked": a no-op success. And
+    // CHECKING a radio is the ordinary click it always was.
+    const off = installCdpMock({ value: 'false', nativeRadio: true })
+    setRefs(TAB, new Map([['e1', fpRef(77)]]), TAB_URL)
+    expect((await execAct({ tab_id: TAB, action: 'uncheck', ref: '@e1' })).ok).toBe(true)
+    expect(inputEventTypes(off)).toHaveLength(0)
+    const on = await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+    expect(on.ok).toBe(true)
+    expect(inputEventTypes(off)).toContain('mousePressed')
+  })
+
+  it('does not call an indeterminate checkbox "already checked" (#706 review)', async () => {
+    // The page read shows `[checked=mixed]`. Reading `checked` alone, a
+    // mixed box whose property was already true got no input at all.
+    const mock = installCdpMock({ value: 'true', nativeIndeterminate: true })
+    setRefs(TAB, new Map([['e1', fpRef(77)]]), TAB_URL)
+
+    const result = await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+
+    expect(result.ok).toBe(true)
+    const data = result.data as Record<string, unknown>
+    expect(data.previous_value).toBe('mixed')
+    expect(data.checked).toBe('true')
+    expect(inputEventTypes(mock)).toContain('mousePressed')
+  })
+
+  it('presses a three-state control once more when the first press lands on the other state', async () => {
+    // mixed, on, off: an uncheck from mixed needs two presses, as a person
+    // would give it. One more, never a loop.
+    const mock = installCdpMock({
+      nativeCheckable: false,
+      axCheckedByPresses: ['mixed', 'true', 'false', 'mixed'],
+    })
+    setRefs(TAB, new Map([['e1', fpRef(77)]]), TAB_URL)
+
+    const result = await execAct({ tab_id: TAB, action: 'uncheck', ref: '@e1' })
+
+    expect(result.ok).toBe(true)
+    const data = result.data as Record<string, unknown>
+    expect(data.previous_value).toBe('mixed')
+    expect(data.checked).toBe('false')
+    expect(data.presses).toBe(2)
+    expect(inputEventTypes(mock).filter((t) => t === 'mousePressed')).toHaveLength(2)
+
+    // A two-state control that simply did not move gets ONE press.
+    const stuck = installCdpMock({ nativeCheckable: false, axChecked: 'false' })
+    setRefs(TAB, new Map([['e1', fpRef(77)]]), TAB_URL)
+    await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+    expect(inputEventTypes(stuck).filter((t) => t === 'mousePressed')).toHaveLength(1)
+  })
+
+  it('reports a control that stopped reporting a state as unverified, not as unchanged (#706 review)', async () => {
+    // A checkable menu item whose menu closes on activation is gone after
+    // the click. The click went in; "did not change" would be a false
+    // failure on the ordinary case, and would abort a batch.
+    const mock = installCdpMock({
+      nativeCheckable: false,
+      axChecked: 'false',
+      axGoneAfterInput: true,
+    })
+    setRefs(TAB, new Map([['e1', fpRef(77)]]), TAB_URL)
+
+    const result = await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+
+    expect(result.ok).toBe(true)
+    const data = result.data as Record<string, unknown>
+    expect(data.state_unverified).toBe('unreadable')
+    expect('checked' in data).toBe(false)
+    expect('state_unchanged' in data).toBe(false)
+    expect(data.input).toBe('trusted')
+    expect(forcedChecked(mock)).toBe(false)
+  })
+
+  it('refuses a check whose state read FAILED with its own reason, not "no state" (#706 review)', async () => {
+    const mock = installCdpMock({ stateReadThrows: 'Cannot find context with specified id' })
+    setRefs(TAB, new Map([['e1', fpRef(77)]]), TAB_URL)
+
+    const result = await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+
+    expect(result.ok).toBe(false)
+    expect(result.error).toMatch(/could not be read just now/)
+    expect(result.error).not.toMatch(/reports no checked or pressed state/)
+    expect((result.data as Record<string, unknown>).refused).toBe('state_unread')
+    expect(inputEventTypes(mock)).toHaveLength(0)
+  })
+
+  it('measures the taught coordinate again after a Space the control did not consume (#707 review)', async () => {
+    // An unconsumed Space scrolls the page. The point measured before the
+    // key would aim the taught click at whatever scrolled under it.
+    installCdpMock({
+      hit: { hit: false, blocker: 'div.cover' },
+      nativeCheckable: false,
+      axChecked: 'false',
+      geometryAfterKey: { x: 40, y: 400, w: 20, h: 20 },
+    })
+    setRefs(TAB, new Map([['e1', fpRef(77)]]), TAB_URL)
+
+    const result = await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+
+    expect(result.ok).toBe(false)
+    const data = result.data as Record<string, unknown>
+    expect(data.keyboard_tried).toBe('unchanged')
+    expect(data.click_point).toEqual([40, 400])
+    expect(result.error).toMatch(/coordinate=\[40, 400\]/)
+  })
+
   it('treats a toggle button (aria-pressed) as a two-state control (#706)', async () => {
     const mock = installCdpMock({ nativeCheckable: false, axPressed: 'true' })
     setRefs(TAB, new Map([['e1', fpRef(77)]]), TAB_URL)
@@ -2708,7 +2974,7 @@ describe('execAct target resolution', () => {
     expect(inputEventTypes(mock)).toContain('mousePressed')
     // The mock's button never changes, so this one honestly fails.
     expect(off.ok).toBe(false)
-    expect(off.error).toMatch(/still reads checked/)
+    expect(off.error).toMatch(/reads checked afterwards/)
   })
 
   it('still forces a NATIVE checkbox whose click did not take, and says so', async () => {
@@ -4529,13 +4795,38 @@ describe('actionability gates', () => {
     expect(result.ok).toBe(false)
     expect(String(result.error)).toMatch(/pointer-events/i)
     const data = result.data as Record<string, unknown>
-    expect(data.refused).toBe('pointer_events_none')
     // No POINTER input, ever; the keyboard was tried and the payload says so.
     expect(inputEventTypes(cdp).filter((t) => t.startsWith('mouse'))).toHaveLength(0)
     expect(data.keyboard_tried).toBe('unchanged')
     expect(data.input).toBe('trusted')
     expect(String(result.error)).toMatch(/does not toggle from the keyboard/)
     expect(data.click_point).toEqual([50, 60])
+    // A key went in, so nothing here may say that nothing did: the copy
+    // narrows its claim to the click, and `refused` (which the backend
+    // renders as "nothing was sent") is withheld.
+    expect(String(result.error)).toMatch(/^no click was sent for the check/)
+    expect(String(result.error)).not.toMatch(/was NOT sent/)
+    expect('refused' in data).toBe(false)
+    expect(data.pointer_events_none).toBe(true)
+  })
+
+  it('keeps `refused` on a pointer-events check when the keyboard sent nothing', async () => {
+    setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
+    const cdp = installCdpMock({
+      hit: { hit: false, blocker: 'span.switch' },
+      pointerEventsNone: true,
+      value: 'false',
+      tabReachable: false,
+    })
+
+    const result = await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+
+    expect(result.ok).toBe(false)
+    const data = result.data as Record<string, unknown>
+    expect(data.refused).toBe('pointer_events_none')
+    expect(data.input).toBe('none')
+    expect(data.keyboard_tried).toBe('not_focusable')
+    expect(inputEventTypes(cdp)).toHaveLength(0)
   })
 
   it('toggles a pointer-events-none checkbox by keyboard instead of refusing (#707)', async () => {
@@ -4556,6 +4847,8 @@ describe('actionability gates', () => {
     const data = result.data as Record<string, unknown>
     expect(data.keyboard_fallback).toBe(true)
     expect(data.intercepted_by).toBe('label.switch')
+    // Said on the success: a control switched off by styling looks the same.
+    expect(data.pointer_events_none).toBe(true)
     expect(data.checked).toBe('true')
     expect(data.input).toBe('trusted')
     expect(inputEventTypes(cdp).filter((t) => t.startsWith('mouse'))).toHaveLength(0)
@@ -5432,6 +5725,24 @@ describe('owned dialogs during an act', () => {
     expect(data.dialog?.message).toBe('Delete this item?')
     expect(data.dialog?.note).toMatch(/do not repeat the click/i)
     expect(data.dialog?.answer_with).toMatch(/chrome_dialog\(tab_id=1/)
+  })
+
+  it('a check that raises a dialog still says its build reads state (#706 review)', async () => {
+    // A switch whose handler asks confirm("Turn off 2FA?"). This success
+    // carries no `checked` (the read-back never ran), and the backend used
+    // to read that absence as "extension older than 0.37" and tell the user
+    // to update a current build. The capability flag is set before anything
+    // can throw, so it rides this exit.
+    setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
+    installCdpMock({ nativeCheckable: false, axChecked: 'false' })
+    vi.mocked(standingDialog).mockReturnValueOnce(null).mockReturnValue(CONFIRM)
+
+    const result = await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+
+    expect(result.ok).toBe(true)
+    const data = result.data as Record<string, unknown>
+    expect(data.dialog).toBeDefined()
+    expect(data.check_reads_state).toBe(true)
   })
 
   it('prefers the named dialog over the stall guess when the event lands late', async () => {

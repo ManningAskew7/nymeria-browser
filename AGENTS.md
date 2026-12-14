@@ -563,28 +563,37 @@ rosters and refusals can tell the two kinds apart. Consequences:
   derive it from tree text, which is page content and could forge a
   ref-shaped line into the region outside the fence.
 - `check`/`uncheck` judge a control by the state IT reports (#706,
-  v0.37.0; `checkState` in act.ts): a native checkbox or radio by its
-  `checked` property, anything else by the accessibility tree's `checked`
-  or `pressed` (`Accessibility.getPartialAXTree` by objectId, the same
-  computation that prints `[checked]` in a read, so ARIA checkboxes,
-  switches, ElementInternals and toggle buttons all count). Before it every
-  target was read as a native input: a check on a ticked ARIA box clicked
-  it OFF, set a `checked` expando and reported success. Traps:
-  - An element that reports NO state (`kind: 'none'`: a label, a wrapper, a
-    role-less div, an ignored node) is refused before any input with
-    `refused: 'no_checked_state'`. Only a native input whose property read
-    failed (`state: 'unread'`) proceeds, because its force path still lands
-    it.
+  v0.37.0; `checkState` in act.ts): a native checkbox or radio by its own
+  property (`nativeCheckState`: an `indeterminate` box reads `mixed`),
+  anything else by the accessibility tree's `checked` or `pressed`
+  (`Accessibility.getPartialAXTree` by objectId with no relatives, read
+  with the SAME `propTristate` the page read prints `[checked]` from, in
+  `axProps.ts`), so ARIA checkboxes, switches, ElementInternals and toggle
+  buttons all count. Before it every target was read as a native input: a
+  check on a ticked ARIA box clicked it OFF, set a `checked` expando and
+  reported success. Traps, most of them review catches:
+  - `extra.check_reads_state = true` is set FIRST and added to every
+    refusal's data by hand. The backend reads that flag (as an identity)
+    to tell this build from an older one. It was first keyed on the
+    `checked` result field, which a check interrupted by its own dialog
+    never gets: the user was told to update a current extension.
+  - Refused before any input, each with its own `refused`: an element
+    that reports NO state (`no_checked_state`: a label, a wrapper, a
+    role-less div, an ignored node), a state read that FAILED
+    (`state_unread`), `uncheck` on a selected radio (`radio_uncheck`: no
+    gesture does that; the old force left the group empty), and a custom
+    control with no position to click (`no_position`).
   - The force path is NATIVE ONLY. A custom control whose click did not
-    move its state fails after verification (`extra.state_unchanged`,
-    `stateUnchangedError`, which says "NOT sent" when no click went in).
+    move its state fails after verification (`state_unchanged: true`,
+    with `checked` naming what it reads), UNLESS the page navigated with
+    the click or the control stopped reporting a state (a menu item whose
+    menu closed): those succeed with `state_unverified` and no `checked`,
+    because the reading is not evidence either way.
+  - From `mixed`, one more press is sent when the first lands on the
+    other definite state (`presses: 2`). One more, never a loop.
   - A custom control's state is whatever its handler writes, possibly a
     tick later: `checkStateAfterInput` polls briefly (400 ms, inside the
     budget) before concluding. A native read never waits.
-  - Every success carries `checked` (the state afterwards). The backend
-    reads its ABSENCE on a successful check as "older than 0.37" and says
-    the ok is not evidence on a custom control, so no success path may
-    drop the key.
 - A check/uncheck a click cannot reach goes in by KEYBOARD (#621 v0.36.0
   for a COVERED control, #707 v0.37.0 for one with `pointer-events: none`;
   `keyboardToggle` in act.ts): the hit test accepts self, descendant or
@@ -598,14 +607,26 @@ rosters and refusals can tell the two kinds apart. Consequences:
   - Native and ARIA controls alike since v0.37.0 (v0.36.0 was native-only
     because the read-back could not see `aria-checked`, so an attempt
     would change the control and report "did not change").
+  - Only where a keyboard user could go: `tabReachable` (tabIndex >= 0)
+    gates it, because `DOM.focus` focuses a `tabindex="-1"` element and
+    inherited `pointer-events: none` puts whole switched-off forms on this
+    route. `not_focusable` (out of the tab order, or `DOM.focus` threw) is
+    separate from `unfocusable` (focus landed elsewhere): only the second
+    is helped by dismissing an overlay.
+  - A Space the control does not consume SCROLLS the page, so after any
+    key the point a refusal teaches is measured again (or not taught).
+  - A pointer-events refusal after a key went in drops `refused` (the
+    backend renders that key as "nothing was sent") and its copy claims
+    only that no CLICK was sent; `pointer_events_none: true` rides both
+    that refusal and a keyboard success.
   - The key goes in ONLY when the control itself holds focus (`holdsFocus`,
     strict equality, unlike `focusLandedIn`: a Space aimed at whatever a
     focus trap handed focus to lands on that instead), and focus is read
     AGAIN after the key, since the check and the key are separate round
     trips (`strayed`).
   - Outcomes that sent a key say so (`unchanged`, `strayed`, `unknown` with
-    `input: "trusted"`); the ones that sent nothing are `unfocusable` and
-    `budget` (`input: "none"`). A null read-back is `unknown`, never "did
+    `input: "trusted"`); the ones that sent nothing are `unfocusable`,
+    `not_focusable` and `budget` (`input: "none"`). A null read-back is `unknown`, never "did
     not change": a retry on a box that changed changes it back.
   - `CdpCallTimeout` and `TabUnusable` RETHROW out of every step. A focus
     handler that raises a dialog hangs `DOM.focus`; swallowed, that read as

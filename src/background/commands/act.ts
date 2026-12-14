@@ -39,7 +39,8 @@ import {
   focusElement,
   focusLandedIn,
   holdsFocus,
-  nativeCheckable,
+  nativeCheckState,
+  tabReachable,
   HIT_TEST_FN,
   hitTest,
   InputBudgetExhausted,
@@ -60,6 +61,7 @@ import {
   type HitTest,
   type Point,
 } from '../input'
+import { propTristate, type AXProperty } from '../axProps'
 import { commitSeq, commitSince, navigationPending, waitForNavSignal } from '../navWatch'
 import { cssResolveExpression, SELECTOR_INVALID, SELECTOR_MISS } from '../shadowWalk'
 import { dropViewportStamp, readViewportStamp, viewportReadExpression } from '../viewportStamp'
@@ -1207,9 +1209,15 @@ function keyboardTriedTail(keyboard: KeyboardToggle | undefined): string {
     case 'unfocusable':
       return (
         ' Keyboard activation was tried first (focus the control, then Space), but ' +
-        'the control did not end up holding focus, so no key was sent and its state ' +
-        'was not changed. Something in front of it is usually holding focus (a ' +
-        'dialog, an overlay), or the control cannot take focus at all.'
+        'focus landed somewhere else, so no key was sent and its state was not ' +
+        'changed. Something in front of it is usually holding focus (a dialog, an ' +
+        'overlay).'
+      )
+    case 'not_focusable':
+      return (
+        ' Keyboard activation was not possible: the control is not in the keyboard ' +
+        'tab order (or cannot take focus at all), so a keyboard user could not ' +
+        'reach it either. No key was sent and its state was not changed.'
       )
     case 'unchanged':
       return (
@@ -1254,6 +1262,10 @@ function noPointKeyboardExit(keyboard: KeyboardToggle, other: string): string {
       'overlay that is holding focus, and retry'
     )
   }
+  if (keyboard === 'budget') {
+    // Nothing was tried yet, so the keyboard is still the way: say only that.
+    return 'no coordinate could be worked out for it here, so the next move is the same call again'
+  }
   // The keyboard was tried and is spent, a coordinate cannot be taught, and
   // check takes no coordinate anyway: name what is left, honestly.
   return (
@@ -1270,9 +1282,20 @@ function noPointKeyboardExit(keyboard: KeyboardToggle, other: string): string {
  * `changed` is the one success. The outcomes that SENT a key are `unchanged`
  * (still focused, state the same), `strayed` (focus had left the control, so
  * the key may have gone elsewhere) and `unknown` (no read-back). The ones
- * that sent NOTHING are `unfocusable` and `budget`.
+ * that sent NOTHING are `unfocusable` (focus landed elsewhere),
+ * `not_focusable` (out of the tab order, or it cannot take focus) and
+ * `budget`. The last two are separate from the first because their exits
+ * differ: dismissing an overlay does nothing for a control that was never
+ * focusable (review catch).
  */
-type KeyboardToggle = 'changed' | 'unchanged' | 'strayed' | 'unknown' | 'unfocusable' | 'budget'
+type KeyboardToggle =
+  | 'changed'
+  | 'unchanged'
+  | 'strayed'
+  | 'unknown'
+  | 'unfocusable'
+  | 'not_focusable'
+  | 'budget'
 
 /**
  * Which way a two-state control stands, by the reading the page read shows.
@@ -1288,22 +1311,10 @@ type KeyboardToggle = 'changed' | 'unchanged' | 'strayed' | 'unknown' | 'unfocus
  * that reports neither: check/uncheck cannot know which way it stands.
  */
 type CheckState =
-  | { kind: 'aria'; state: 'true' | 'false' | 'mixed' }
-  // `unread`: a real input whose property read failed. Not refused, because
-  // the native read-back and force path still land it the right way.
-  | { kind: 'native'; state: 'true' | 'false' | 'unread' }
-  | { kind: 'none' }
-
-function axTristate(
-  props: { name?: string; value?: { value?: unknown } }[] | undefined,
-  name: string,
-): 'true' | 'false' | 'mixed' | null {
-  const v = props?.find((p) => p.name === name)?.value?.value
-  if (v === true || v === 'true') return 'true'
-  if (v === false || v === 'false') return 'false'
-  if (v === 'mixed') return 'mixed'
-  return null
-}
+  | { kind: 'native' | 'aria'; state: 'true' | 'false' | 'mixed'; radio: boolean }
+  // `unread`: the read itself failed (a context destroyed mid-navigation),
+  // which is a different refusal from "this element has no state".
+  | { kind: 'none'; unread?: true }
 
 /**
  * Read a control's two-state reading (#706). Before this, check/uncheck
@@ -1312,27 +1323,31 @@ function axTristate(
  * toggled an already-ticked box OFF, and the force path then set a `checked`
  * expando the page never reads and reported success.
  *
- * Session-layer failures rethrow; any other failure to read a non-native
- * control is `none`, which the caller refuses on: acting on a state it
- * could not read is how a box gets flipped the wrong way.
+ * The accessibility read asks by objectId with no relatives, so the node
+ * that comes back first is the element itself. Blink sends `checked` for the
+ * checkable roles and `pressed` for a toggle button, never both, and neither
+ * for a plain button or a role that cannot be checked.
+ *
+ * Session-layer failures rethrow; any other failure is `none` marked
+ * `unread`, which the caller refuses on: acting on a state it could not
+ * read is how a box gets flipped the wrong way.
  */
 async function checkState(session: Cdp, objectId: string): Promise<CheckState> {
-  const sessionFailure = (e: unknown) => e instanceof CdpCallTimeout || e instanceof TabUnusable
   try {
-    if (await nativeCheckable(session, objectId)) {
-      const value = await readValue(session, objectId)
-      return { kind: 'native', state: value === 'true' || value === 'false' ? value : 'unread' }
-    }
+    const native = await nativeCheckState(session, objectId)
+    if (native) return { kind: 'native', ...native }
     const resp = await sendCommand<{
-      nodes?: { ignored?: boolean; properties?: { name?: string; value?: { value?: unknown } }[] }[]
+      nodes?: { ignored?: boolean; role?: { value?: unknown }; properties?: AXProperty[] }[]
     }>(session, 'Accessibility.getPartialAXTree', { objectId, fetchRelatives: false })
     const node = resp.nodes?.[0]
     if (!node || node.ignored) return { kind: 'none' }
-    const state = axTristate(node.properties, 'checked') ?? axTristate(node.properties, 'pressed')
-    return state ? { kind: 'aria', state } : { kind: 'none' }
+    const state = propTristate(node.properties, 'checked') ?? propTristate(node.properties, 'pressed')
+    if (!state) return { kind: 'none' }
+    const role = axString(node.role)
+    return { kind: 'aria', state, radio: role === 'radio' || role === 'menuitemradio' }
   } catch (e) {
-    if (sessionFailure(e)) throw e
-    return { kind: 'none' }
+    if (e instanceof CdpCallTimeout || e instanceof TabUnusable) throw e
+    return { kind: 'none', unread: true }
   }
 }
 
@@ -1366,7 +1381,15 @@ async function checkStateAfterInput(
  * refused with nothing sent, because "make it checked" has no meaning for a
  * control that cannot say whether it is.
  */
-function noCheckStateError(action: ActionName, target: string | null): string {
+function noCheckStateError(action: ActionName, target: string | null, unread: boolean): string {
+  if (unread) {
+    return (
+      `the ${action} was NOT sent: the state of ${target ?? 'that element'} could not ` +
+      'be read just now (the page may be navigating or re-rendering), and acting ' +
+      'without knowing which way it stands could flip it the wrong way. Re-read the ' +
+      'page and retry.'
+    )
+  }
   return (
     `the ${action} was NOT sent: ${target ?? 'that element'} reports no checked or ` +
     'pressed state to the browser (it is not a checkbox, radio, switch or toggle ' +
@@ -1379,41 +1402,42 @@ function noCheckStateError(action: ActionName, target: string | null): string {
 }
 
 /**
- * The click went in and the control still reads the other way (#706). Only
- * for a control whose state is NOT a native property: there is nothing to
- * force, and the old force path "succeeded" by writing a property no page
+ * `uncheck` on a selected radio. No gesture unchecks a radio: the old code
+ * forced a native one off, leaving its group with nothing selected and the
+ * page's handlers unrun, and an ARIA one failed with advice about pressing
+ * again (review catch).
+ */
+function radioUncheckError(target: string | null): string {
+  return (
+    `the uncheck was NOT sent: ${target ?? 'that element'} is a radio button, and a ` +
+    'radio is not unchecked on its own. Choose the option you want instead ' +
+    '(action="check" on another radio in the same group), which unselects this one.'
+  )
+}
+
+/** A custom control that could not be clicked at all, and has nothing to force. */
+function noPositionError(action: ActionName, target: string | null): string {
+  return (
+    `the ${action} was NOT sent: no position could be worked out for ` +
+    `${target ?? 'the control'} (it has no layout box right now, or sits in a frame ` +
+    'whose position could not be read), and its state is not a property this tool ' +
+    'may set directly. Re-read the page and retry, or scroll it into view first.'
+  )
+}
+
+/**
+ * The click went in and the control reads the other way afterwards (#706).
+ * Only for a control whose state is NOT a native property: there is nothing
+ * to force, and the old force path "succeeded" by writing a property no page
  * reads.
  */
-function stateUnchangedError(
-  action: ActionName,
-  target: string | null,
-  now: string,
-  sent: boolean,
-): string {
-  const who = target ?? 'the control'
-  if (!sent) {
-    return (
-      `the ${action} was NOT sent: no position could be worked out for ${who} ` +
-      '(it has no layout box right now, or sits in a frame whose position could not ' +
-      'be read), and its state is not a property this tool may set directly. ' +
-      'Re-read the page and retry, or scroll it into view first.'
-    )
-  }
-  if (now === 'unread') {
-    return (
-      `the ${action} was sent, but ${who} no longer reports a state afterwards, so ` +
-      'whether it changed is UNKNOWN (the page may have replaced the control). ' +
-      'Re-read the page to see how it stands before retrying: a retry on a control ' +
-      'that did change would change it back.'
-    )
-  }
+function stateUnchangedError(action: ActionName, target: string | null, now: unknown): string {
   const reads = now === 'mixed' ? 'partly checked (mixed)' : now === 'true' ? 'checked' : 'unchecked'
   return (
-    `the ${action} was sent, but ${who} still reads ${reads} afterwards. Nothing was ` +
-    'forced: its state is whatever the page says it is. It may be switched off by ' +
-    'the page, need a different gesture, or update only after something else ' +
-    'happens. Re-read the page before retrying (a three-state control can need a ' +
-    'second press).'
+    `the ${action} was sent, but ${target ?? 'the control'} reads ${reads} afterwards. ` +
+    'Nothing was forced: its state is whatever the page says it is. It may be ' +
+    'switched off by the page, need a different gesture, or update only after ' +
+    'something else happens. Re-read the page before retrying.'
   )
 }
 
@@ -1421,10 +1445,12 @@ function stateUnchangedError(
 const KEY_WAS_SENT: ReadonlySet<KeyboardToggle> = new Set(['unchanged', 'strayed', 'unknown'])
 
 /**
- * Toggle a checkbox or radio the way a keyboard user does: focus it, press
- * Space (#621). The route for a control whose click point is covered by a
- * SIBLING (the standard styled checkbox: a real input under a drawn div),
- * which the hit test cannot tell from a genuine overlay.
+ * Toggle a two-state control the way a keyboard user does: focus it, press
+ * Space (#621). The route for a control a click cannot reach: one whose
+ * click point is covered by a SIBLING (the standard styled checkbox: a real
+ * input under a drawn div, which the hit test cannot tell from a genuine
+ * overlay), or one hidden with `pointer-events: none` under its label
+ * (#707).
  *
  * The verdict is the state read-back (`checkState`), which since #706 reads
  * an ARIA control's state as well as a native input's, so both kinds are
@@ -1451,11 +1477,15 @@ async function keyboardToggle(
 ): Promise<KeyboardToggle> {
   const sessionFailure = (e: unknown) => e instanceof CdpCallTimeout || e instanceof TabUnusable
   if (budgetSpent(deadline)) return 'budget'
+  // `DOM.focus` will focus a tabindex="-1" element no Tab press reaches, and
+  // inherited `pointer-events: none` puts whole switched-off forms on this
+  // route: the keyboard goes only where a keyboard user could.
   try {
+    if (!(await tabReachable(session, objectId))) return 'not_focusable'
     await focusElement(session, objectId)
   } catch (e) {
     if (sessionFailure(e)) throw e
-    return 'unfocusable'
+    return 'not_focusable'
   }
   const focused = async (): Promise<boolean> => {
     try {
@@ -1475,7 +1505,7 @@ async function keyboardToggle(
   const now = await ackWithinDeadline(checkStateAfterInput(session, objectId, want, deadline))
   // No reading at all (the read failed, or the control stopped reporting a
   // state) is not "did not change".
-  if (now.kind === 'none' || now.state === 'unread') return 'unknown'
+  if (now.kind === 'none') return 'unknown'
   if (now.state === String(want)) return 'changed'
   return (await focused()) ? 'unchanged' : 'strayed'
 }
@@ -1874,8 +1904,12 @@ function pointerEventsNoneError(
       ? noPointKeyboardExit(keyboard, 'that other element')
       : 're-read the page and target that element by its own @ref (coordinate ' +
         'clicks cannot reach inside a cross-origin frame)'
+  // After a keyboard attempt "was NOT sent" can be false: a Space may have
+  // gone in. The claim is narrowed to the click, which is always true, and
+  // the tail says what the keyboard did (review catch).
+  const lead = keyboard ? `no click was sent for the ${action}` : `the ${action} was NOT sent`
   return (
-    `the ${action} was NOT sent: ${target ?? 'that element'} has CSS ` +
+    `${lead}: ${target ?? 'that element'} has CSS ` +
     '"pointer-events: none", so it cannot receive a click where it stands, and the ' +
     `click would have landed on ${blocker ?? 'whatever sits behind it'} instead. Do ` +
     'not read that as an overlay to dismiss: with the way completely clear this ' +
@@ -4445,6 +4479,13 @@ export async function execAct(args: unknown, ctx?: ExecContext): Promise<Command
       case 'uncheck': {
         if (!objectId) return { ok: false, status: 'error', error: `${a.action} requires ref` }
         const want = a.action === 'check'
+        // The capability marker the backend reads (as an identity) to tell
+        // this build from one that judged every target as a native input.
+        // Set before anything can throw, so it rides every exit, the
+        // dialog-interrupted success included: keying that on a result
+        // field instead told the user to update a current extension
+        // (review catch).
+        extra.check_reads_state = true
         // #706: the state is read the way the page read shows it, native
         // property or the browser's own accessibility reading. An element
         // that reports neither is refused before anything is sent: without
@@ -4455,146 +4496,226 @@ export async function execAct(args: unknown, ctx?: ExecContext): Promise<Command
           return {
             ok: false,
             status: 'error',
-            error: noCheckStateError(a.action, target),
+            error: noCheckStateError(a.action, target, before.unread === true),
             data: {
               action: a.action,
               target,
               ...selectorFacts,
-              refused: 'no_checked_state',
+              refused: before.unread ? 'state_unread' : 'no_checked_state',
               input: 'none',
+              check_reads_state: true,
             },
           }
         }
-        previousValue = before.state === 'unread' ? null : before.state
+        if (!want && before.radio && before.state === 'true') {
+          return {
+            ok: false,
+            status: 'error',
+            error: radioUncheckError(target),
+            data: {
+              action: a.action,
+              target,
+              ...selectorFacts,
+              refused: 'radio_uncheck',
+              input: 'none',
+              check_reads_state: true,
+            },
+          }
+        }
+        previousValue = before.state
         const native = before.kind === 'native'
-        const already = before.state === String(want)
-        if (!already) {
-          // Click it like a person would; only force the property if the real
-          // click did not take (some custom widgets swallow it), and only on
-          // a native input, the one kind whose property IS its state.
-          await scrollIntoView(elementSession, objectId)
-          const geo = await elementGeometry(elementSession, objectId)
-          if (geo) {
-            const dp = await dispatchPointFor(elementSession, elementBackendNodeId, geo.point)
-            const teachPoint = teachablePoint(elementSession, dp, geo.point)
-            const ht = await hitTest(elementSession, objectId, geo.point)
-            const peMiss =
-              pointerEventsMiss(actionability, ht) &&
-              (await stillPointerEventsNone(elementSession, objectId))
-            if (!ht.hit || peMiss) {
-              // #621, #707: a click cannot reach it, but that is not the end
-              // for a checkbox. The standard styled checkbox is a real input
-              // under a SIBLING div (read as a cover) or hidden with
-              // `pointer-events: none` under its label (read as a miss), and
-              // inside a cross-origin frame none of either refusal's exits
-              // exist. A person tabs to it and presses Space; try that
-              // before refusing. Never the force path: that one skips the
-              // page's handlers, which is why these cases refuse.
-              const toggled = await keyboardToggle(
-                elementSession,
-                objectId,
-                want,
-                budgetDeadline,
-              )
-              if (toggled === 'changed') {
-                inputMode = 'trusted'
-                extra.keyboard_fallback = true
-                extra.intercepted_by = ht.blocker ?? null
-                extra.checked = String(want)
-                // The Space carried none: say so rather than drop them unseen.
-                if (modifiers !== 0) extra.modifiers_ignored = true
-                break
+        if (before.state === String(want)) {
+          extra.checked = before.state
+          break
+        }
+        // Click it like a person would; only force the property if the real
+        // click did not take (some custom widgets swallow it), and only on
+        // a native input, the one kind whose property IS its state.
+        await scrollIntoView(elementSession, objectId)
+        const geo = await elementGeometry(elementSession, objectId)
+        let clickedAt: Point | null = null
+        if (geo) {
+          const dp = await dispatchPointFor(elementSession, elementBackendNodeId, geo.point)
+          const teachPoint = teachablePoint(elementSession, dp, geo.point)
+          const ht = await hitTest(elementSession, objectId, geo.point)
+          const peMiss =
+            pointerEventsMiss(actionability, ht) &&
+            (await stillPointerEventsNone(elementSession, objectId))
+          if (!ht.hit || peMiss) {
+            // #621, #707: a click cannot reach it, but that is not the end
+            // for a checkbox. The standard styled checkbox is a real input
+            // under a SIBLING div (read as a cover) or hidden with
+            // `pointer-events: none` under its label (read as a miss), and
+            // inside a cross-origin frame none of either refusal's exits
+            // exist. A person tabs to it and presses Space; try that
+            // before refusing. Never the force path: that one skips the
+            // page's handlers, which is why these cases refuse.
+            const toggled = await keyboardToggle(elementSession, objectId, want, budgetDeadline)
+            if (toggled === 'changed') {
+              inputMode = 'trusted'
+              extra.keyboard_fallback = true
+              extra.intercepted_by = ht.blocker ?? null
+              // Said on the success too: "switched off by styling" is a
+              // story the caller may need, and the refusal no longer tells it.
+              if (peMiss) extra.pointer_events_none = true
+              extra.checked = String(want)
+              // The Space carried none: say so rather than drop them unseen.
+              if (modifiers !== 0) extra.modifiers_ignored = true
+              break
+            }
+            // The point to teach. A Space the control did not consume
+            // SCROLLS the page (the default action on a focused non-button),
+            // so after any key the point measured before it is stale and
+            // would aim the taught click at whatever scrolled under it:
+            // measured again, or not taught (review catch).
+            let point = teachPoint
+            if (KEY_WAS_SENT.has(toggled)) {
+              point = null
+              try {
+                await scrollIntoView(elementSession, objectId)
+                const after = await elementGeometry(elementSession, objectId)
+                if (after) {
+                  const dpAfter = await dispatchPointFor(
+                    elementSession,
+                    elementBackendNodeId,
+                    after.point,
+                  )
+                  point = teachablePoint(elementSession, dpAfter, after.point)
+                }
+              } catch (e) {
+                if (e instanceof CdpCallTimeout || e instanceof TabUnusable) throw e
               }
-              // #191: a taught point is live geometry, so the stamp the
-              // viewport gate reads is dropped, and only on the exits that
-              // TEACH one (a keyboard toggle that works hands over none).
-              if (teachPoint) dropViewportStamp(tabId)
+            }
+            // #191: a taught point is live geometry, so the stamp the
+            // viewport gate reads is dropped, and only on the exits that
+            // TEACH one (a keyboard toggle that works hands over none).
+            if (point) dropViewportStamp(tabId)
+            const keySent = KEY_WAS_SENT.has(toggled)
+            return {
+              ok: false,
+              status: 'error',
+              // Same reading as the click family: a target that ignores
+              // pointer events was never covered, so the copy names that
+              // instead of blaming the element the click would hit.
+              error: peMiss
+                ? pointerEventsNoneError(a.action, target, ht.blocker, point, toggled)
+                : coveredPointError(a.action, target, ht.blocker, point, toggled),
+              data: {
+                ...(peMiss ? { action: a.action, target } : {}),
+                ...selectorFacts,
+                // `refused` promises "nothing was sent" to the backend's
+                // own sentence, so it is withheld once a key went in.
+                ...(peMiss && !keySent ? { refused: 'pointer_events_none' } : {}),
+                ...(peMiss ? { pointer_events_none: true } : {}),
+                intercepted_by: ht.blocker ?? null,
+                ...(point ? { click_point: [Math.round(point.x), Math.round(point.y)] } : {}),
+                keyboard_tried: toggled,
+                // "trusted" exactly when a Space did reach the page.
+                input: keySent ? 'trusted' : 'none',
+                check_reads_state: true,
+              },
+            }
+          }
+          if (dp) {
+            // Same dispatch-space gate as click: a parent overlay eats the
+            // real click, and the force path below would then mask it.
+            const ownerHit = await frameOwnerAtPoint(elementSession, dp)
+            if (ownerHit && !ownerHit.hit) {
               return {
                 ok: false,
                 status: 'error',
-                // Same reading as the click family: a target that ignores
-                // pointer events was never covered, so the copy names that
-                // instead of blaming the element the click would hit.
-                error: peMiss
-                  ? pointerEventsNoneError(a.action, target, ht.blocker, teachPoint, toggled)
-                  : coveredPointError(a.action, target, ht.blocker, teachPoint, toggled),
+                error: frameOccludedError(a.action, target, ownerHit.blocker),
                 data: {
-                  ...(peMiss ? { action: a.action, target } : {}),
                   ...selectorFacts,
-                  ...(peMiss ? { refused: 'pointer_events_none' } : {}),
-                  intercepted_by: ht.blocker ?? null,
-                  ...(teachPoint
-                    ? { click_point: [Math.round(teachPoint.x), Math.round(teachPoint.y)] }
-                    : {}),
-                  keyboard_tried: toggled,
-                  // "trusted" exactly when a Space did reach the page.
-                  input: KEY_WAS_SENT.has(toggled) ? 'trusted' : 'none',
+                  intercepted_by: ownerHit.blocker ?? null,
+                  occluded_in: 'embedding-document',
+                  input: 'none',
+                  check_reads_state: true,
                 },
               }
             }
-            if (dp) {
-              // Same dispatch-space gate as click: a parent overlay eats the
-              // real click, and the force path below would then mask it.
-              const ownerHit = await frameOwnerAtPoint(elementSession, dp)
-              if (ownerHit && !ownerHit.hit) {
-                return {
-                  ok: false,
-                  status: 'error',
-                  error: frameOccludedError(a.action, target, ownerHit.blocker),
-                  data: {
-                    ...selectorFacts,
-                    intercepted_by: ownerHit.blocker ?? null,
-                    occluded_in: 'embedding-document',
-                    input: 'none',
-                  },
-                }
-              }
-              await trustedClick(elementSession, dp, { modifiers, deadline: budgetDeadline })
-              inputMode = 'trusted'
-            }
-            // dp null (same-process frame position unreadable): fall through
-            // to the state read-back, whose force path is the honest fallback
-            // for a native input.
+            await trustedClick(elementSession, dp, { modifiers, deadline: budgetDeadline })
+            inputMode = 'trusted'
+            clickedAt = dp
           }
-          // Deadlined for the same reason the dispatch itself is, and this is
-          // the only verb that needs it said separately: its verification runs
-          // HERE, inside the action, rather than after the switch where the
-          // post-dispatch liveness check sits. A click that raises a dialog
-          // asynchronously (a setTimeout'ed alert, a queued beforeunload) acks
-          // fine and then suspends the renderer, and this read would queue
-          // behind it for the whole transport timeout. A stall here means the
-          // click landed, which is exactly what the caught error reports.
-          const now = await ackWithinDeadline(
+          // dp null (same-process frame position unreadable): fall through
+          // to the state read-back, whose force path is the honest fallback
+          // for a native input.
+        }
+        // Deadlined for the same reason the dispatch itself is, and this is
+        // the only verb that needs it said separately: its verification runs
+        // HERE, inside the action, rather than after the switch where the
+        // post-dispatch liveness check sits. A click that raises a dialog
+        // asynchronously (a setTimeout'ed alert, a queued beforeunload) acks
+        // fine and then suspends the renderer, and this read would queue
+        // behind it for the whole transport timeout. A stall here means the
+        // click landed, which is exactly what the caught error reports.
+        let now = await ackWithinDeadline(
+          checkStateAfterInput(elementSession, objectId, want, budgetDeadline),
+        )
+        // A three-state control steps mixed, on, off: from mixed the first
+        // press can land on the other definite state, and a person would
+        // press once more. One more, never a loop.
+        if (
+          clickedAt &&
+          before.state === 'mixed' &&
+          now.kind !== 'none' &&
+          now.state !== 'mixed' &&
+          now.state !== String(want) &&
+          !budgetSpent(budgetDeadline)
+        ) {
+          await trustedClick(elementSession, clickedAt, { modifiers, deadline: budgetDeadline })
+          extra.presses = 2
+          now = await ackWithinDeadline(
             checkStateAfterInput(elementSession, objectId, want, budgetDeadline),
           )
-          const reads = now.kind === 'none' || now.state === 'unread' ? null : now.state
-          if (reads === String(want)) {
-            extra.checked = reads
-          } else if (native) {
-            await callOn(
-              elementSession,
-              objectId,
-              `function(want){
-                if (this.checked !== want) {
-                  this.checked = want;
-                  this.dispatchEvent(new Event('input', {bubbles: true}));
-                  this.dispatchEvent(new Event('change', {bubbles: true}));
-                }
-              }`,
-              [want],
-            )
-            inputMode = 'synthetic'
-            extra.synthetic_reason = 'the real click did not change the control state'
-            extra.checked = String(want)
-          } else {
-            // Nothing to force on a control whose state is the page's own
-            // attribute. Failed after verification, so the console and
-            // network evidence for WHY rides along.
-            extra.state_unchanged = reads ?? 'unread'
-            if (reads) extra.checked = reads
-          }
-        } else {
+        }
+        if (now.kind !== 'none' && now.state === String(want)) {
+          extra.checked = now.state
+        } else if (native) {
+          await callOn(
+            elementSession,
+            objectId,
+            `function(want){
+              if (this.checked !== want || this.indeterminate) {
+                this.indeterminate = false;
+                this.checked = want;
+                this.dispatchEvent(new Event('input', {bubbles: true}));
+                this.dispatchEvent(new Event('change', {bubbles: true}));
+              }
+            }`,
+            [want],
+          )
+          inputMode = 'synthetic'
+          extra.synthetic_reason = 'the real click did not change the control state'
           extra.checked = String(want)
+        } else if (!clickedAt) {
+          // Nothing went in and there is nothing to force.
+          return {
+            ok: false,
+            status: 'error',
+            error: noPositionError(a.action, target),
+            data: {
+              action: a.action,
+              target,
+              ...selectorFacts,
+              refused: 'no_position',
+              input: 'none',
+              check_reads_state: true,
+            },
+          }
+        } else if (now.kind === 'none') {
+          // The control stopped reporting a state after the click: a menu
+          // item whose menu closed, a control the page replaced. The click
+          // went in and its effect is not readable from here, which is
+          // "unverified", not "did not change".
+          extra.state_unverified = 'unreadable'
+        } else {
+          // Nothing to force on a control whose state is the page's own
+          // attribute. Failed after verification, so the console and
+          // network evidence for WHY rides along.
+          extra.state_unchanged = true
+          extra.checked = now.state
         }
         break
       }
@@ -5413,14 +5534,22 @@ export async function execAct(args: unknown, ctx?: ExecContext): Promise<Command
         : undeliveredError(a.action)
     return { ok: false, status: 'error', error, data }
   }
-  // #706: a check/uncheck whose click was delivered and whose control still
-  // reads the other way. After `delivered`, which is the more basic story.
-  if (typeof extra.state_unchanged === 'string') {
-    return {
-      ok: false,
-      status: 'error',
-      error: stateUnchangedError(a.action, target, extra.state_unchanged, inputMode !== 'none'),
-      data,
+  // #706: a check/uncheck whose click was delivered and whose control reads
+  // the other way. Not when the page moved on with the click: the reading
+  // then belongs to a document on its way out, and "did not change" about a
+  // toggle whose handler navigates is a false failure (review catch).
+  if (extra.state_unchanged === true) {
+    if (data.navigated === true || data.url_changed === true || 'navigation_pending' in data) {
+      delete data.state_unchanged
+      delete data.checked
+      data.state_unverified = 'navigated'
+    } else {
+      return {
+        ok: false,
+        status: 'error',
+        error: stateUnchangedError(a.action, target, extra.checked),
+        data,
+      }
     }
   }
   return { ok: true, status: 'success', data }
