@@ -295,6 +295,30 @@ describe('compactForResult (#618)', () => {
     expect(entries).toHaveLength(3)
   })
 
+  it('keeps a browser advisory apart from a page message with the same words', () => {
+    const { entries } = compactForResult([err('blocked', 1), err('blocked', 2, { browser: true })], {
+      limit: 5,
+      maxChars: 400,
+    })
+
+    expect(entries).toHaveLength(2)
+    expect(entries.map((e) => e.browser ?? false)).toEqual([false, true])
+  })
+
+  it('applies the limit AFTER the collapse, so one repeated message cannot fill the list', () => {
+    const spam = Array.from({ length: 5 }, (_, i) => err('same', 10 + i))
+    const { entries, total } = compactForResult([err('first', 1), err('second', 2), ...spam], {
+      limit: 2,
+      maxChars: 400,
+    })
+
+    expect(entries.map((e) => [e.text, e.count])).toEqual([
+      ['second', undefined],
+      ['same', 5],
+    ])
+    expect(total).toBe(3)
+  })
+
   it('shows the newest distinct messages and counts the ones it left out', () => {
     const many = Array.from({ length: 8 }, (_, i) => err(`e${i}`, i))
     const { entries, total } = compactForResult(many, { limit: 5, maxChars: 400 })

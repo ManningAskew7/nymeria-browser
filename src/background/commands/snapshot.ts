@@ -149,18 +149,34 @@ function shouldKeep(node: AXNode, detail: 'interactive' | 'full' | 'minimal'): b
   return isInteractive(node) || STRUCTURAL_ROLES.has(role)
 }
 
+/**
+ * Quote-escape page text for a tree line. The BACKSLASH is escaped first
+ * (review catch): escaping only `"` let a label ending in `\` turn our own
+ * closing quote into an escaped one, so a name like `offers\" [checked] \"`
+ * read, by ordinary escape rules, as a short name followed by a real
+ * `[checked]` marker (or a forged `[ref=@eN]`). Everything the line carries
+ * outside the quotes is ours; this is what keeps that true.
+ */
 function escapeQuoted(s: string): string {
-  return s.replace(/"/g, '\\"')
+  return s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+}
+
+/** The first `max` UTF-16 units of `s`, never ending on half a surrogate pair. */
+function cutText(s: string, max: number): string {
+  if (s.length <= max) return s
+  const cut = s.slice(0, max)
+  const last = cut.charCodeAt(cut.length - 1)
+  return last >= 0xd800 && last <= 0xdbff ? cut.slice(0, -1) : cut
 }
 
 function renderName(node: AXNode): string {
   const name = strVal(node.name).trim()
-  return name ? ` "${escapeQuoted(name.slice(0, 200))}"` : ''
+  return name ? ` "${escapeQuoted(cutText(name, 200))}"` : ''
 }
 
 function renderValue(node: AXNode): string {
   const value = strVal(node.value).trim()
-  return value ? ` value="${escapeQuoted(value.slice(0, 200))}"` : ''
+  return value ? ` value="${escapeQuoted(cutText(value, 200))}"` : ''
 }
 
 /** One property's raw value, or undefined when the node does not carry it. */
@@ -175,11 +191,16 @@ function propValue(props: AXProperty[] | undefined, name: string): unknown {
  * "true" / "false" / "mixed", never as booleans, which is why `propBool`
  * cannot read them: it rendered nothing for exactly the ticked-checkbox case
  * (#617). A boolean is accepted too, so a Chrome that changes its mind does
- * not silently blank the marker again.
+ * not silently blank the marker again. `undefined` means the node does not
+ * carry the property at all, which is a different fact from "false".
  */
-function propTristate(props: AXProperty[] | undefined, name: string): 'true' | 'mixed' | undefined {
+function propTristate(
+  props: AXProperty[] | undefined,
+  name: string,
+): 'true' | 'false' | 'mixed' | undefined {
   const v = propValue(props, name)
   if (v === true || v === 'true') return 'true'
+  if (v === false || v === 'false') return 'false'
   if (v === 'mixed') return 'mixed'
   return undefined
 }
@@ -189,8 +210,21 @@ function propTristate(props: AXProperty[] | undefined, name: string): 'true' | '
  * as opposed to what it is called. Without them a ticked checkbox and an
  * unticked one render identically, and every "did my click land" check costs
  * a screenshot. Only a TRUE state is marked (an unticked box is simply
- * unmarked), with one exception: `expanded` is news both ways, since
- * `[collapsed]` says "this opens something" where no marker says it does not.
+ * unmarked), with two exceptions written both ways:
+ *
+ *  - `expanded`: `[collapsed]` says "this opens something" where no marker
+ *    says it does not;
+ *  - `pressed`: only a TOGGLE button carries the property, so without
+ *    `[pressed=false]` an off toggle and a plain button rendered the same
+ *    and "no marker" could not be read as "off" (review catch). `checked`
+ *    needs no such spelling, because every checkbox, radio and switch
+ *    carries it; `selected` gets none, because every option, row and cell
+ *    carries `selected: false` and marking it would bury the one that is on.
+ *
+ * A control that exposes NO state to the browser (a styled div toggle with
+ * no ARIA, a tab list with no aria-selected) gets no marker whichever way it
+ * stands. The backend docstring says so: absence proves "off" only for the
+ * roles that always carry the property.
  *
  * These are read from the browser-computed accessibility properties and
  * rendered OUTSIDE the quoted name, so a page cannot forge one by writing
@@ -205,15 +239,19 @@ function renderState(node: AXNode, role: string): string {
   if (!props || props.length === 0) return ''
   const marks: string[] = []
   const checked = propTristate(props, 'checked')
-  if (checked) marks.push(checked === 'mixed' ? '[checked=mixed]' : '[checked]')
+  if (checked === 'true') marks.push('[checked]')
+  else if (checked === 'mixed') marks.push('[checked=mixed]')
   const pressed = propTristate(props, 'pressed')
-  if (pressed) marks.push(pressed === 'mixed' ? '[pressed=mixed]' : '[pressed]')
+  if (pressed === 'true') marks.push('[pressed]')
+  else if (pressed) marks.push(`[pressed=${pressed}]`)
   if (propBool(props, 'selected')) marks.push('[selected]')
   const expanded = propBool(props, 'expanded')
   if (expanded !== undefined) marks.push(expanded ? '[expanded]' : '[collapsed]')
   if (propBool(props, 'disabled')) marks.push('[disabled]')
-  // With nothing focused, the DOCUMENT is: marking it would put `[focused]`
-  // on nearly every read's first line and teach the reader to skip it.
+  // The DOCUMENT reports `focused` whenever focus sits in its frame and on
+  // no element, which is the ordinary resting state: marking it would put
+  // `[focused]` on nearly every read's first line and teach the reader to
+  // skip it.
   if (propBool(props, 'focused') && !DOCUMENT_ROLES.has(role)) marks.push('[focused]')
   if (propBool(props, 'required')) marks.push('[required]')
   if (propBool(props, 'readonly')) marks.push('[readonly]')

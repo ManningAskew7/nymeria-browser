@@ -566,8 +566,15 @@ rosters and refusals can tell the two kinds apart. Consequences:
   (#617, v0.31.0; `renderState` in snapshot.ts): `[checked]`,
   `[checked=mixed]`, `[pressed]`, `[selected]`, `[expanded]` /
   `[collapsed]`, `[disabled]`, `[focused]`, `[required]`, `[readonly]`,
-  `[invalid]`. Only a TRUE state is marked, except `expanded`, which is
-  news both ways. Traps: CDP sends `checked` and `pressed` as tristate
+  `[invalid]`. Only a TRUE state is marked, with two exceptions written
+  both ways: `expanded`, and `pressed` (`[pressed=false]`: only a toggle
+  carries the property, so without it an off toggle and a plain button
+  rendered the same). A control that exposes no state (a styled div, a
+  tab list with no `aria-selected`) gets no marker either way, so "no
+  marker means off" holds only for roles that always carry the property
+  (checkbox, radio, switch). `escapeQuoted` escapes the BACKSLASH before
+  the quote: with quotes alone, a label ending in a backslash closed our
+  quote and wrote its own `[checked]` or `[ref=@eN]` outside it. Traps: CDP sends `checked` and `pressed` as tristate
   STRINGS ("true" / "false" / "mixed"), so `propBool` reads nothing for
   them; `invalid` is a token that reads "false" on every valid field;
   with nothing focused the DOCUMENT is, so document roles never get
@@ -938,7 +945,10 @@ rosters and refusals can tell the two kinds apart. Consequences:
   guarantee: an app that FETCHES before it redraws is quiet while the
   request is in flight, so `settled: true` can still be the old screen.
   The backend says so outside the fence; never upgrade this branch to an
-  "arrived" claim without a destination-side signal. The settle is raced
+  "arrived" claim without a destination-side signal. A route that turns
+  into a real LOAD inside the pause (settle reason `navigated`, or a commit
+  since the call began) is reported in the COMMITTED shape, never under
+  `same_document`, and a tab that closed in the pause is tab-gone. The settle is raced
   against a standing dialog like the load wait (a route guard's confirm
   suspends the page and the probe would ride its whole deadline).
 - `GLOBAL_READ_SNIPPET` (`worlds.ts`) is the ONE way a probe body reads a

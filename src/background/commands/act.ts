@@ -156,8 +156,10 @@ const SHADOW_WALK_EVERY_N_POLLS = 5
 const INVALID_SELECTOR_PREFIX = 'not a valid '
 const MAX_CONSOLE_IN_RESULT = 5
 /** How much of one console message an act result carries (#618). Enough for
- *  an error's message and the head of a stack or a logged object; the whole
- *  text stays in the buffer for `chrome_console`. */
+ *  an error's message and the head of a stack or a long logged string; the
+ *  whole text stays in the buffer for `chrome_console`. (A logged OBJECT is
+ *  already short by the time it gets here: CDP sends object arguments by
+ *  reference, so the buffer holds its description, "Object" or "Array(3)".) */
 const MAX_CONSOLE_TEXT_CHARS = 400
 /**
  * How long verification waits for a STARTED navigation to commit before

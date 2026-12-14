@@ -277,6 +277,105 @@ describe('same-document navigation (finding F1)', () => {
     expect(result.data).toHaveProperty('dialog')
   })
 
+  it('does not wait out the pause when a dialog opens during it (#619 review)', async () => {
+    routeMove('https://portal.example/#/users', { before: 'Home', after: 'Users' })
+    // A settle that never comes back: a route guard's confirm() suspends the
+    // page, so the probe would ride its whole deadline. The race has to win.
+    vi.mocked(settle).mockImplementation(() => new Promise(() => undefined))
+    const dialog = { type: 'confirm', message: 'Discard changes?', url: 'https://portal.example/' }
+    vi.mocked(raceStandingDialog)
+      .mockImplementationOnce(async (_tabId, work) => ({ kind: 'work' as const, value: await work }))
+      .mockImplementationOnce(async () => ({ kind: 'dialog' as const, dialog }) as never)
+
+    const result = await execNavigate({ tab_id: TAB, url: 'https://portal.example/#/users' })
+
+    expect(result.ok).toBe(false)
+    expect(result.data).toHaveProperty('dialog')
+  })
+
+  it('names a dialog that is standing when the pause ends, even if the race missed it (#619 review)', async () => {
+    routeMove('https://portal.example/#/users', { before: 'Home', after: 'Users' })
+    const dialog = { type: 'confirm', message: 'Discard changes?', url: 'https://portal.example/' }
+    // Clear at the belt check after the load wait, standing after the pause.
+    vi.mocked(standingDialog).mockReturnValueOnce(null).mockReturnValue(dialog as never)
+
+    const result = await execNavigate({ tab_id: TAB, url: 'https://portal.example/#/users' })
+
+    expect(result.ok).toBe(false)
+    expect(result.data).toHaveProperty('dialog')
+    expect(result.data).not.toHaveProperty('same_document')
+  })
+
+  it('reports a route that turned into a real load as a load, not a same-document move (#619 review)', async () => {
+    // A guard that answers the hash change with `location.href = login`: the
+    // settle probe dies with the old document and says so.
+    const nav = wireNav()
+    const target = 'https://portal.example/#/users'
+    const login = 'https://login.example/'
+    let moved = false
+    vi.mocked(settle).mockImplementation(async () => {
+      moved = true
+      nav.beforeNavigate({ tabId: TAB, url: login, frameId: 0 })
+      nav.committed({ tabId: TAB, url: login, frameId: 0 })
+      return { settled: true, reason: 'navigated', ms: 900 }
+    })
+    ;(chrome.tabs.get as unknown) = vi.fn(async () => ({
+      id: TAB,
+      url: moved ? login : target,
+      title: moved ? 'Sign in' : 'Home',
+      status: 'complete',
+    }))
+    ;(chrome.tabs.update as unknown) = vi.fn(async () => {
+      nav.fragmentUpdated({ tabId: TAB, url: target, frameId: 0 })
+      return { id: TAB, url: target, title: 'Home', status: 'complete' }
+    })
+
+    const result = await execNavigate({ tab_id: TAB, url: target })
+
+    expect(result.ok).toBe(true)
+    const data = result.data as Record<string, unknown>
+    expect(data.url).toBe(login)
+    expect(data.title).toBe('Sign in')
+    expect(data.complete).toBe(true)
+    // "No page loaded" would be false here, so the flag that says it is gone.
+    expect(data).not.toHaveProperty('same_document')
+  })
+
+  it('keeps a move whose pause could not be measured as a same-document success (#619 review)', async () => {
+    routeMove('https://portal.example/#/users', { before: 'Home', after: 'Users' })
+    vi.mocked(settle).mockResolvedValue({ settled: false, reason: 'unavailable', ms: 3 })
+
+    const result = await execNavigate({ tab_id: TAB, url: 'https://portal.example/#/users' })
+
+    expect(result.ok).toBe(true)
+    const data = result.data as Record<string, unknown>
+    expect(data.same_document).toBe(true)
+    expect(data.settled).toEqual({ settled: false, reason: 'unavailable', ms: 3 })
+  })
+
+  it('fails when the tab closes during the pause instead of reporting an arrival (#619 review)', async () => {
+    const nav = wireNav()
+    const target = 'https://portal.example/#/users'
+    let closed = false
+    vi.mocked(settle).mockImplementation(async () => {
+      closed = true
+      return { settled: false, reason: 'unavailable', ms: 5 }
+    })
+    ;(chrome.tabs.get as unknown) = vi.fn(async () => {
+      if (closed) throw new Error('No tab with id: 1')
+      return { id: TAB, url: target, title: 'Home', status: 'complete' }
+    })
+    ;(chrome.tabs.update as unknown) = vi.fn(async () => {
+      nav.fragmentUpdated({ tabId: TAB, url: target, frameId: 0 })
+      return { id: TAB, url: target, title: 'Home', status: 'complete' }
+    })
+
+    const result = await execNavigate({ tab_id: TAB, url: target })
+
+    expect(result.ok).toBe(false)
+    expect(result.error).toMatch(/tab was closed/)
+  })
+
   it('pays the redraw pause only on a same-document move, never on a real load (#619)', async () => {
     const nav = wireNav()
     installTabsMock({

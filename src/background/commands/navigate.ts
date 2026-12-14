@@ -213,6 +213,12 @@ export async function execNavigate(args: unknown): Promise<CommandResult> {
       dialog: standingDialogPayload(a.tab_id, d),
     },
   })
+  const tabGone = (): CommandResult => ({
+    ok: false,
+    status: 'error',
+    error: `the tab was closed while the navigation to ${a.url} was in flight.`,
+    data: { tab_id: a.tab_id, requested_url: a.url },
+  })
   if (outcome.kind === 'dialog') return dialogResult(outcome.dialog)
   // Belt over the race: whichever branch won, a dialog standing NOW is the
   // story (the outcome work can finish off the OLD document's state in the
@@ -266,14 +272,45 @@ export async function execNavigate(args: unknown): Promise<CommandResult> {
       if (settled.kind === 'dialog') return dialogResult(settled.dialog)
       const settledDialog = standingDialog(a.tab_id)
       if (settledDialog) return dialogResult(settledDialog)
-      const after = (await chrome.tabs.get(a.tab_id).catch(() => null)) ?? finalTab ?? tab
+      const after = await chrome.tabs.get(a.tab_id).catch(() => null)
+      // The tab can close inside the pause. The pre-pause record would still
+      // answer, and report an arrival in a tab that no longer exists.
+      if (!after) return tabGone()
+      // A route that turns into a real LOAD (a guard that sends the browser
+      // to a login page) is no longer a same-document move: the settle probe
+      // died with the document (`navigated`), or a commit landed. Reported
+      // under `same_document` it would tell the reader "no page loaded" about
+      // a page that did, and withhold the HTTP status behind it.
+      const commit = commitSince(a.tab_id, seqBefore)
+      if (commit || settled.value.reason === 'navigated') {
+        const complete =
+          settled.value.reason === 'navigated'
+            ? settled.value.settled
+            : await waitForTabComplete(
+                a.tab_id,
+                Math.max(0, t0 + TAB_LOAD_WAIT_MS - Date.now()),
+              )
+        const landed = await chrome.tabs.get(a.tab_id).catch(() => null)
+        if (!landed) return tabGone()
+        return {
+          ok: true,
+          status: 'success',
+          data: {
+            tab_id: a.tab_id,
+            url: landed.url ?? commit?.url ?? nav.url,
+            title: landed.title,
+            complete,
+            ...statusPayload(a.tab_id, t0, [commit?.url, landed.url]),
+          },
+        }
+      }
       return {
         ok: true,
         status: 'success',
         data: {
           tab_id: a.tab_id,
-          url: after?.url ?? nav.url,
-          title: after?.title,
+          url: after.url ?? nav.url,
+          title: after.title,
           same_document: true,
           settled: settled.value,
         },
@@ -310,11 +347,6 @@ export async function execNavigate(args: unknown): Promise<CommandResult> {
         data: { tab_id: a.tab_id, url: (finalTab ?? tab)?.url, requested_url: a.url },
       }
     case 'tab-gone':
-      return {
-        ok: false,
-        status: 'error',
-        error: `the tab was closed while the navigation to ${a.url} was in flight.`,
-        data: { tab_id: a.tab_id, requested_url: a.url },
-      }
+      return tabGone()
   }
 }
