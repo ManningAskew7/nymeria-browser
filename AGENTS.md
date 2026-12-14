@@ -562,20 +562,42 @@ rosters and refusals can tell the two kinds apart. Consequences:
   clickable" note. Keep that count structured; the backend must never
   derive it from tree text, which is page content and could forge a
   ref-shaped line into the region outside the fence.
-- A COVERED `check`/`uncheck` goes in by KEYBOARD (#621, v0.36.0;
+- `check`/`uncheck` judge a control by the state IT reports (#706,
+  v0.37.0; `checkState` in act.ts): a native checkbox or radio by its
+  `checked` property, anything else by the accessibility tree's `checked`
+  or `pressed` (`Accessibility.getPartialAXTree` by objectId, the same
+  computation that prints `[checked]` in a read, so ARIA checkboxes,
+  switches, ElementInternals and toggle buttons all count). Before it every
+  target was read as a native input: a check on a ticked ARIA box clicked
+  it OFF, set a `checked` expando and reported success. Traps:
+  - An element that reports NO state (`kind: 'none'`: a label, a wrapper, a
+    role-less div, an ignored node) is refused before any input with
+    `refused: 'no_checked_state'`. Only a native input whose property read
+    failed (`state: 'unread'`) proceeds, because its force path still lands
+    it.
+  - The force path is NATIVE ONLY. A custom control whose click did not
+    move its state fails after verification (`extra.state_unchanged`,
+    `stateUnchangedError`, which says "NOT sent" when no click went in).
+  - A custom control's state is whatever its handler writes, possibly a
+    tick later: `checkStateAfterInput` polls briefly (400 ms, inside the
+    budget) before concluding. A native read never waits.
+  - Every success carries `checked` (the state afterwards). The backend
+    reads its ABSENCE on a successful check as "older than 0.37" and says
+    the ok is not evidence on a custom control, so no success path may
+    drop the key.
+- A check/uncheck a click cannot reach goes in by KEYBOARD (#621 v0.36.0
+  for a COVERED control, #707 v0.37.0 for one with `pointer-events: none`;
   `keyboardToggle` in act.ts): the hit test accepts self, descendant or
-  ancestor, so a styled checkbox's SIBLING overlay reads as a cover, and the
-  old refusal named exits that do not exist inside a frame (the cover's own
-  ref on a static div, a coordinate the verb does not take). Now the control
-  is focused and sent a trusted Space; the state read-back is the verdict and
-  the result carries `keyboard_fallback: true` plus `intercepted_by`. Traps,
-  most of them review catches:
-  - NATIVE checkbox and radio inputs only (`nativeCheckable`). An ARIA
-    checkbox toggles on Space but keeps its state in `aria-checked`, which
-    `readValue` does not read, so the attempt would change it and report
-    "did not change"; those keep the plain refusal (`not_native`, no key,
-    no `keyboard_tried`), whose copy offers the keyboard as an exit the
-    agent can still take.
+  ancestor, so a styled checkbox's SIBLING overlay reads as a cover (and a
+  real input hidden under its label reads as a pointer-events miss), and
+  the old refusals named exits that do not exist inside a frame (the
+  cover's own ref on a static div, a coordinate the verb does not take).
+  Now the control is focused and sent a trusted Space; the state read-back
+  is the verdict and the result carries `keyboard_fallback: true` plus
+  `intercepted_by`. Traps, most of them review catches:
+  - Native and ARIA controls alike since v0.37.0 (v0.36.0 was native-only
+    because the read-back could not see `aria-checked`, so an attempt
+    would change the control and report "did not change").
   - The key goes in ONLY when the control itself holds focus (`holdsFocus`,
     strict equality, unlike `focusLandedIn`: a Space aimed at whatever a
     focus trap handed focus to lands on that instead), and focus is read
@@ -591,13 +613,14 @@ rosters and refusals can tell the two kinds apart. Consequences:
   - Nothing is ever forced on this branch (a forced property skips the
     page's handlers, which is the reason covered refuses at all).
   - The no-coordinate refusal copy depends on the outcome and never offers
-    the gesture that just failed: the Tab-then-Space route is named only
-    for `not_native`, where it was not tried.
+    the gesture that just failed (`noPointKeyboardExit`, shared by the
+    covered and the pointer-events refusals, as is `keyboardTriedTail`).
   - The viewport stamp is dropped only on exits that TEACH a coordinate, so
     a keyboard success leaves it standing.
-  - Left alone, filed in the backend backlog: the pointer-events-none branch
-    of the same verb gets no keyboard attempt, and the verb's own read-back
-    and force path are blind to ARIA state.
+  - A refusal TEACHES a coordinate only through `teachablePoint` (#708):
+    null for anything behind a cross-origin frame's session, including a
+    same-process frame nested in one, whose dispatch point is in that
+    session's space and not the root's.
 - A FIXED PAUSE is `action: "wait"` with `hold_ms` (#620, v0.35.0), capped
   at 10 s (`MAX_HOLD_MS`; `batch.ts` hand-copies it as `HOLD_CAP_MS`). A
   bare wait is a settle and returns at the first quiet moment, so before
