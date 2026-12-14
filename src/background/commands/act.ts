@@ -424,8 +424,14 @@ function undeliveredError(action: ActionName): string {
  * listed both): two ref clicks were told the tab was broken, and a coordinate
  * click on the visible row worked first time.
  *
- * Says nothing about the tab's health, and the caller stamps no swallowed
+ * Asserts nothing about the tab's health, and the caller stamps no swallowed
  * input for it: an invisible target proves nothing about the tab either way.
+ * The copy therefore leads with the target and keeps the tab as the SECOND
+ * thing to suspect, never ruling it out (review catch: an invisible target
+ * that won the hit test in the probe's own document is the same evidence of
+ * a discarding tab as a visible one, so "the tab needs no recovery" was a
+ * claim this path cannot make). A miss on the visible control then takes the
+ * ordinary path: suppressed-input copy and the stamp.
  */
 function invisibleUndeliveredError(action: ActionName): string {
   return (
@@ -434,8 +440,9 @@ function invisibleUndeliveredError(action: ActionName): string {
     'means it is a hidden twin of a control you can see: pages keep an invisible copy ' +
     'of a row or button beside the visible one, and a page read lists both. Re-read ' +
     'the page and use the ref of the VISIBLE element (check which one a screenshot ' +
-    'shows), or click the visible control by coordinate from a screenshot. This is ' +
-    'not evidence that the tab is discarding input: the tab needs no recovery.'
+    'shows), or click the visible control by coordinate from a screenshot. Try that ' +
+    'first. Only if input to the visible control is ALSO not delivered is the tab ' +
+    'itself discarding input, and that result will say how to recover it.'
   )
 }
 

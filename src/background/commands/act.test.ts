@@ -1810,6 +1810,34 @@ describe('verification payload', () => {
       }
     })
 
+    it('ends the pause when a dialog opens, and fails naming the dialog', async () => {
+      // The page is suspended on the dialog: holding on would just burn the
+      // pause, and reporting a completed one would let the next step act on
+      // a page that cannot respond.
+      installCdpMock()
+      const confirm: StandingDialogT = {
+        type: 'confirm',
+        message: 'Leave?',
+        url: TAB_URL,
+        openedAt: Date.now(),
+        deadlineAt: Date.now() + 60_000,
+      }
+      vi.mocked(raceStandingDialog).mockResolvedValueOnce({ kind: 'dialog', dialog: confirm })
+
+      const result = await execAct({ tab_id: TAB, action: 'wait', hold_ms: 5_000 })
+
+      expect(result.ok).toBe(false)
+      expect(result.error).toMatch(/pause was interrupted/)
+      expect(result.error).toMatch(/confirm dialog/)
+      const data = result.data as Record<string, unknown>
+      expect((data.dialog as { type?: string }).type).toBe('confirm')
+      // Not a completed pause, and not an ordinary settle either: the backend
+      // reads `held_ms` as "it paused" and `condition: settle` as "an old
+      // build ignored the pause".
+      expect('held_ms' in data).toBe(false)
+      expect('condition' in data).toBe(false)
+    })
+
     it('refuses a pause combined with a condition: they are two different waits', async () => {
       installCdpMock({ bodyText: 'ready' })
 
@@ -2874,10 +2902,15 @@ describe('input delivery', () => {
     expect(result.error).toMatch(/target is invisible/)
     expect(result.error).toMatch(/re-read/i)
     expect(result.error).toMatch(/coordinate/)
-    // The wrong recovery must not be offered at all: nothing here says the
-    // tab is broken.
+    // The wrong recovery must not be offered: nothing here sends the agent
+    // to navigate away or close the tab.
     expect(result.error).not.toMatch(/suppressed/)
     expect(result.error).not.toMatch(/close the tab/)
+    expect(result.error).not.toMatch(/navigat/)
+    // Nor is the tab declared healthy: an invisible target proves nothing
+    // about it either way, so the tab stays the second thing to suspect.
+    expect(result.error).not.toMatch(/needs no recovery/)
+    expect(result.error).toMatch(/Only if input to the visible control is ALSO not delivered/)
   })
 
   it('does not mark the tab as swallowing input over an invisible target (#629)', async () => {

@@ -582,7 +582,14 @@ rosters and refusals can tell the two kinds apart. Consequences:
   click), and `recordSwallowedInput` is NOT stamped: an invisible target
   proves nothing about the tab, and stamping it made `chrome_health` report
   a healthy tab as swallowing input, the second of two wrong signals
-  toward "navigate away, close the tab". Nothing is cleared either.
+  toward "navigate away, close the tab". Nothing is cleared either. The
+  copy must not rule the tab OUT (review catch: an invisible target that
+  won the hit test in the probe's own document is the same evidence of a
+  discarding tab as a visible one): it says to try the visible control
+  first, and a miss there takes the ordinary path, copy and stamp. The
+  backend reads a failed pause by two keys: `held_ms` means it paused,
+  `condition: "settle"` means an older build ran a settle in its place, so
+  a dialog-interrupted pause must carry neither.
 - Tree lines carry control STATE after the value and before the ref
   (#617, v0.31.0; `renderState` in snapshot.ts): `[checked]`,
   `[checked=mixed]`, `[pressed]`, `[selected]`, `[expanded]` /
