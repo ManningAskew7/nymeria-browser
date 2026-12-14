@@ -1723,6 +1723,130 @@ describe('verification payload', () => {
     expect(typeof data.waited_ms, 'the cost is still reported').toBe('number')
   })
 
+  describe('a fixed pause: action="wait" with hold_ms (#620)', () => {
+    // A bare wait is a settle: it returns at the first quiet moment (about
+    // 250ms for a 4000ms ask), and nothing else in a batch can hold a fixed
+    // time. "Load more" hides for a second or two while rows load, the page
+    // is quiet meanwhile, and the next click lands on nothing.
+
+    it('holds for the time asked, however quiet the page is', async () => {
+      vi.useFakeTimers()
+      try {
+        installCdpMock()
+        let done = false
+        const pending = execAct({ tab_id: TAB, action: 'wait', hold_ms: 1_500 }).then((r) => {
+          done = true
+          return r
+        })
+        await vi.advanceTimersByTimeAsync(1_400)
+        expect(done, 'a settle would have returned long before this').toBe(false)
+        await vi.advanceTimersByTimeAsync(200)
+        const result = await pending
+
+        expect(result.ok).toBe(true)
+        const data = result.data as Record<string, unknown>
+        expect(data.action).toBe('wait')
+        expect(data.held_ms).toBe(1_500)
+        expect(data.input).toBe('none')
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('reports no condition, so a batch does not read the pause as consent to a navigation', async () => {
+      // batch.ts treats `found: true` beside a condition as "the agent asked
+      // to see this page change" and stops guarding the tail against a
+      // navigation. A pause names no outcome and must not buy that.
+      vi.useFakeTimers()
+      try {
+        installCdpMock()
+        const pending = execAct({ tab_id: TAB, action: 'wait', hold_ms: 300 })
+        await vi.advanceTimersByTimeAsync(400)
+        const data = (await pending).data as Record<string, unknown>
+
+        expect('found' in data).toBe(false)
+        expect('condition' in data).toBe(false)
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('caps the pause at ten seconds and says what was asked', async () => {
+      vi.useFakeTimers()
+      try {
+        installCdpMock()
+        const pending = execAct({ tab_id: TAB, action: 'wait', hold_ms: 60_000 })
+        await vi.advanceTimersByTimeAsync(10_100)
+        const result = await pending
+
+        expect(result.ok).toBe(true)
+        const data = result.data as Record<string, unknown>
+        expect(data.held_ms).toBe(10_000)
+        expect(data.hold_capped_from_ms).toBe(60_000)
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('fails when the time budget cuts the pause short, so the steps after it do not run early', async () => {
+      vi.useFakeTimers()
+      try {
+        installCdpMock()
+        // Room for well under the pause asked (the budget also reserves a
+        // margin for getting the answer out).
+        const ctx = { deadline: Date.now() + 3_000, budgetMs: 30_000 }
+        const pending = execAct({ tab_id: TAB, action: 'wait', hold_ms: 8_000 }, ctx)
+        await vi.advanceTimersByTimeAsync(8_100)
+        const result = await pending
+
+        expect(result.ok).toBe(false)
+        expect(result.error).toMatch(/pause was cut short/)
+        const data = result.data as Record<string, unknown>
+        expect(data.budget_clamped).toBe(true)
+        expect(data.held_ms as number).toBeLessThan(8_000)
+        expect(data.hold_requested_ms).toBe(8_000)
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('refuses a pause combined with a condition: they are two different waits', async () => {
+      installCdpMock({ bodyText: 'ready' })
+
+      const result = await execAct({
+        tab_id: TAB,
+        action: 'wait',
+        hold_ms: 500,
+        wait_for: { text: 'ready' },
+      })
+
+      expect(result.ok).toBe(false)
+      expect(result.error).toMatch(/hold_ms/)
+      expect(result.error).toMatch(/condition/)
+    })
+
+    it('refuses hold_ms on an action that is not a wait, rather than ignoring it', async () => {
+      setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
+      const cdp = installCdpMock()
+
+      const result = await execAct({ tab_id: TAB, action: 'click', ref: '@e1', hold_ms: 500 })
+
+      expect(result.ok).toBe(false)
+      expect(result.error).toMatch(/hold_ms/)
+      expect(inputEventTypes(cdp), 'nothing was dispatched').toHaveLength(0)
+    })
+
+    it('treats hold_ms of zero or less as not asked: an ordinary settle', async () => {
+      installCdpMock()
+
+      const result = await execAct({ tab_id: TAB, action: 'wait', hold_ms: 0, timeout_ms: 200 })
+
+      const data = result.data as Record<string, unknown>
+      expect(data.condition).toBe('settle')
+      expect('held_ms' in data).toBe(false)
+    })
+  })
+
   it('never grows the flag on a bare settle, which has no condition to be true', async () => {
     setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
     installCdpMock()

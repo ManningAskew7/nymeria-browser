@@ -562,6 +562,18 @@ rosters and refusals can tell the two kinds apart. Consequences:
   clickable" note. Keep that count structured; the backend must never
   derive it from tree text, which is page content and could forge a
   ref-shaped line into the region outside the fence.
+- A FIXED PAUSE is `action: "wait"` with `hold_ms` (#620, v0.35.0), capped
+  at 10 s (`MAX_HOLD_MS`; `batch.ts` hand-copies it as `HOLD_CAP_MS`). A
+  bare wait is a settle and returns at the first quiet moment, so before
+  this nothing in a batch could hold a set time and a page that is quiet
+  WHILE it works (a "Load more" that hides while rows load) got its next
+  click early. Traps: the pause reports `held_ms` and deliberately NO
+  `found` / `condition`, because `batch.ts` reads that pair as consent to a
+  navigation; a pause the budget cuts short FAILS (the steps after it must
+  not run early), which is why the batch's step floor for a pause is its
+  length plus working room, so it stops BEFORE a pause it cannot finish;
+  `hold_ms` with a condition, or on any other action, is refused up front
+  rather than ignored.
 - An UNDELIVERED act on an INVISIBLE target is its own failure (#629,
   v0.34.0; `invisibleUndeliveredError`): with `target_invisible` set and a
   conclusive `input_delivered: "no"`, the error names the target (usually a

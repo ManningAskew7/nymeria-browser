@@ -430,6 +430,60 @@ describe('batch wall-clock budget (#162)', () => {
     }
   })
 
+  it('a fixed pause needs its own length on the clock: 10.5s left runs a click but not a 9s pause (#620)', async () => {
+    // A pause that the budget cuts short FAILS (the steps after it would run
+    // early), so starting one that cannot finish is starting it to fail.
+    // Stopping before it names the real cause while the answer is cheap.
+    vi.useFakeTimers()
+    try {
+      const mkRun = () =>
+        vi.fn<(type: string, args: unknown, ctx?: unknown) => Promise<CommandResult>>(async () => {
+          vi.setSystemTime(Date.now() + 49_500)
+          return okResult()
+        })
+      const start = Date.now()
+
+      const runA = mkRun()
+      const click = await execBatch(
+        { tab_id: TAB, actions: [{ type: 'act' }, { type: 'act', args: { action: 'click' } }] },
+        runA,
+        { deadline: start + 60_000, budgetMs: 60_000 },
+      )
+      expect(click.ok).toBe(true)
+      expect(runA).toHaveBeenCalledTimes(2)
+
+      vi.setSystemTime(start)
+      const runB = mkRun()
+      const pause = await execBatch(
+        {
+          tab_id: TAB,
+          actions: [{ type: 'act' }, { type: 'act', args: { action: 'wait', hold_ms: 9_000 } }],
+        },
+        runB,
+        { deadline: start + 60_000, budgetMs: 60_000 },
+      )
+      expect(pause.ok).toBe(false)
+      expect(runB, 'the pause must not start on 10.5s').toHaveBeenCalledTimes(1)
+      expect(String(pause.error)).toMatch(/NOT attempted/)
+
+      // A short pause fits the ordinary floor.
+      vi.setSystemTime(start)
+      const runC = mkRun()
+      const short = await execBatch(
+        {
+          tab_id: TAB,
+          actions: [{ type: 'act' }, { type: 'act', args: { action: 'wait', hold_ms: 1_000 } }],
+        },
+        runC,
+        { deadline: start + 60_000, budgetMs: 60_000 },
+      )
+      expect(short.ok).toBe(true)
+      expect(runC).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('a load verb needs the bigger floor: 20s left runs a snapshot but not a navigate', async () => {
     // navigate/history/tabs-create/reload internally wait up to ~25s for the
     // load; starting one with 20s on the clock is starting it to fail, while

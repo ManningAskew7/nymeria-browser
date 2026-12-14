@@ -137,6 +137,8 @@ interface ActArgs {
   to_ref?: string
   wait_for?: WaitFor
   timeout_ms?: number
+  /** `action: "wait"` only: pause for exactly this long (#620). */
+  hold_ms?: number
   // upload
   file_name?: string
   file_mime?: string
@@ -144,6 +146,14 @@ interface ActArgs {
 }
 
 const DEFAULT_WAIT_MS = 5_000
+/**
+ * The longest fixed pause one `wait` may hold (#620). A pause is the blunt
+ * tool for a page that is quiet while it works (a "Load more" that hides for
+ * a second or two): long enough for that, short enough that a batch of them
+ * cannot become a way to park a tab, and a condition is the right tool for
+ * anything longer.
+ */
+const MAX_HOLD_MS = 10_000
 const WAIT_POLL_MS = 100
 /** How often a `wait_for.ref` of `css=` pays the open-shadow-root walk:
  *  every poll would run a whole-DOM traversal ten times a second for the
@@ -3156,6 +3166,33 @@ export async function execAct(args: unknown, ctx?: ExecContext): Promise<Command
 
   const tabId = a.tab_id
   const startedAt = Date.now()
+  // `hold_ms <= 0` is treated as unset, the same reading `timeout_ms` gets.
+  const holdAskedMs = typeof a.hold_ms === 'number' && a.hold_ms > 0 ? a.hold_ms : null
+  if (holdAskedMs !== null) {
+    // Refused up front, before anything is dispatched: a pause silently
+    // dropped from a click would leave the agent believing it waited.
+    if (a.action !== 'wait') {
+      return {
+        ok: false,
+        status: 'error',
+        error:
+          `hold_ms is a fixed pause and belongs to action "wait" only, not "${a.action}". ` +
+          'Nothing was dispatched. To pause after this action, add a separate wait step ' +
+          'with hold_ms; to wait for an outcome, give this action a wait condition instead.',
+      }
+    }
+    const w = a.wait_for
+    if (w && (w.text || w.ref || w.url_contains)) {
+      return {
+        ok: false,
+        status: 'error',
+        error:
+          'hold_ms is a fixed pause and takes no condition: a condition ends the wait ' +
+          'as soon as it holds, a pause never ends early. Pass the condition with ' +
+          'timeout_ms, or hold_ms alone.',
+      }
+    }
+  }
   // #162: the wire budget as one wall clock over the whole command. Every
   // stage below is individually bounded, but bounds are ADDITIVE: a cold
   // attach plus geometry plus per-character dispatches plus settle plus the
@@ -3232,6 +3269,74 @@ export async function execAct(args: unknown, ctx?: ExecContext): Promise<Command
           input: 'none',
           ...localDiagnostics(tabId, startedAt, urlBefore),
         },
+      }
+    }
+    if (holdAskedMs !== null) {
+      // #620: a FIXED pause. A bare wait is a settle, which returns at the
+      // first quiet moment (about 250ms of a 4000ms ask), and nothing else a
+      // batch can run holds a set time; a page that is quiet WHILE it works
+      // (a "Load more" that hides while rows load) needs exactly that.
+      //
+      // Deliberately reports no `found` and no `condition`: batch.ts reads
+      // that pair as "the agent asked to see this change" and stops guarding
+      // the tail against a navigation, and a pause names no outcome.
+      const wantedMs = Math.min(holdAskedMs, MAX_HOLD_MS)
+      const windowMs = clampToBudget(wantedMs)
+      const holdStart = Date.now()
+      const held = await raceStandingDialog(
+        tabId,
+        new Promise<void>((resolve) => setTimeout(resolve, windowMs)),
+      )
+      if (held.kind === 'dialog') {
+        const d = held.dialog
+        return {
+          ok: false,
+          status: 'error',
+          error:
+            `the pause was interrupted: a ${d.type} dialog opened: "${d.message}". ` +
+            `The page is paused on it. ${dialogAnswerSentence(tabId, d)}.`,
+          data: {
+            action: 'wait',
+            dialog: standingDialogPayload(tabId, d),
+            ...localDiagnostics(tabId, startedAt, urlBefore),
+          },
+        }
+      }
+      const heldMs = Date.now() - holdStart
+      // Cut short by the shared clock: a FAILURE, unlike a clamped settle.
+      // The steps after a pause were written to run after it, and running
+      // them early is the half-landed batch this exists to prevent.
+      const cutShort = windowMs < wantedMs
+      const data = await buildVerification({
+        action: 'wait',
+        target: null,
+        tabId,
+        startedAt,
+        urlBefore,
+        navSeqBefore,
+        objectId: null,
+        elementSession: tabId,
+        inputMode: 'none',
+        settleResult: null,
+        budgetDeadline,
+        extra: {
+          held_ms: cutShort ? heldMs : wantedMs,
+          ...(holdAskedMs > MAX_HOLD_MS ? { hold_capped_from_ms: holdAskedMs } : {}),
+          ...(cutShort ? { hold_requested_ms: wantedMs, budget_clamped: true } : {}),
+        },
+      })
+      return {
+        ok: !cutShort,
+        status: cutShort ? 'error' : 'success',
+        data,
+        ...(cutShort
+          ? {
+              error:
+                `the pause was cut short at ~${heldMs}ms of the ${wantedMs}ms asked: the ` +
+                "command's time budget ran out. Whatever was meant to run after it has " +
+                'NOT been given its full wait; split the work across calls.',
+            }
+          : {}),
       }
     }
     // timeout_ms <= 0 is treated as unset, matching the backend's reading.

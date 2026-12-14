@@ -78,12 +78,26 @@ const ALLOWED_IN_BATCH = new Set([
  */
 const LOAD_STEP_FLOOR_MS = 26_000
 const STEP_FLOOR_MS = 10_000
+/** act.ts MAX_HOLD_MS, hand-copied (the same pattern as the wait constants
+ *  the backend mirrors): the longest pause one wait step may hold. */
+const HOLD_CAP_MS = 10_000
+/** Dispatch, the pre-flight checks and verification around a pause. */
+const HOLD_ROOM_MS = 3_000
 
 function stepFloorMs(action: BatchAction): number {
   if (action.type === 'navigate' || action.type === 'history') return LOAD_STEP_FLOOR_MS
   if (action.type === 'tabs') {
     const verb = (action.args as { action?: unknown } | undefined)?.action
     if (verb === 'create' || verb === 'reload') return LOAD_STEP_FLOOR_MS
+  }
+  if (action.type === 'act') {
+    // A fixed pause (#620) needs its whole length plus the ordinary working
+    // room: one the clock cuts short FAILS, so starting it without that is
+    // starting it to fail. The cap mirrors act.ts MAX_HOLD_MS.
+    const hold = (action.args as { hold_ms?: unknown } | undefined)?.hold_ms
+    if (typeof hold === 'number' && hold > 0) {
+      return Math.max(STEP_FLOOR_MS, Math.min(hold, HOLD_CAP_MS) + HOLD_ROOM_MS)
+    }
   }
   return STEP_FLOOR_MS
 }
