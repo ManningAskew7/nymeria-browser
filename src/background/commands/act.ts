@@ -403,6 +403,33 @@ function undeliveredError(action: ActionName): string {
 }
 
 /**
+ * What to tell an agent whose click on an INVISIBLE target vanished (#629).
+ *
+ * `undeliveredError` reads the same symptom as suppressed input and sends the
+ * agent to navigate away or close the tab. With `target_invisible` set there
+ * is a nearer cause that needs neither: the element fails the visibility
+ * check, so the input went to a point where the page shows something else,
+ * or nothing. The usual shape is a hidden TWIN of a visible control (the
+ * Entra "Pick an account" row kept one beside the real row, and the tree
+ * listed both): two ref clicks were told the tab was broken, and a coordinate
+ * click on the visible row worked first time.
+ *
+ * Says nothing about the tab's health, and the caller stamps no swallowed
+ * input for it: an invisible target proves nothing about the tab either way.
+ */
+function invisibleUndeliveredError(action: ActionName): string {
+  return (
+    `the ${action} was dispatched but the page received no event, so it did nothing. ` +
+    'The target is invisible (it fails the browser\'s visibility check), which usually ' +
+    'means it is a hidden twin of a control you can see: pages keep an invisible copy ' +
+    'of a row or button beside the visible one, and a page read lists both. Re-read ' +
+    'the page and use the ref of the VISIBLE element (check which one a screenshot ' +
+    'shows), or click the visible control by coordinate from a screenshot. This is ' +
+    'not evidence that the tab is discarding input: the tab needs no recovery.'
+  )
+}
+
+/**
  * What to tell an agent whose page will not run a script.
  *
  * Separate from `undeliveredError` because the cause and the recovery both
@@ -4579,6 +4606,13 @@ export async function execAct(args: unknown, ctx?: ExecContext): Promise<Command
           unknownReason =
             'the probe counted nothing, but a nested frame below the target ' +
             'could have received it (the probe watches the target document only)'
+        } else if (extra.target_invisible === true) {
+          // #629: an invisible target that got no event explains itself (the
+          // input went where the page shows something else), so this is NOT
+          // an observation of the tab swallowing input. Stamping it made
+          // `chrome_health` call a healthy tab broken, the second of two
+          // wrong signals toward the same wrong recovery. Nothing is cleared
+          // either: this miss says nothing about the tab in either direction.
         } else if (!chooserInterceptedSince(tabId, startedAt)) {
           // Observed swallowed: stamp the evidence the health read reports
           // (#188). Only the CONCLUSIVE no, because an unknown must not
@@ -4895,7 +4929,11 @@ export async function execAct(args: unknown, ctx?: ExecContext): Promise<Command
     }
   }
   if (delivered === 'no') {
-    return { ok: false, status: 'error', error: undeliveredError(a.action), data }
+    const error =
+      extra.target_invisible === true
+        ? invisibleUndeliveredError(a.action)
+        : undeliveredError(a.action)
+    return { ok: false, status: 'error', error, data }
   }
   return { ok: true, status: 'success', data }
 }

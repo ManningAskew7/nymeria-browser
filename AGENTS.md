@@ -562,6 +562,15 @@ rosters and refusals can tell the two kinds apart. Consequences:
   clickable" note. Keep that count structured; the backend must never
   derive it from tree text, which is page content and could forge a
   ref-shaped line into the region outside the fence.
+- An UNDELIVERED act on an INVISIBLE target is its own failure (#629,
+  v0.34.0; `invisibleUndeliveredError`): with `target_invisible` set and a
+  conclusive `input_delivered: "no"`, the error names the target (usually a
+  hidden twin of a visible control, which a page read lists beside the real
+  one) and the route out (the visible element's ref, or a coordinate
+  click), and `recordSwallowedInput` is NOT stamped: an invisible target
+  proves nothing about the tab, and stamping it made `chrome_health` report
+  a healthy tab as swallowing input, the second of two wrong signals
+  toward "navigate away, close the tab". Nothing is cleared either.
 - Tree lines carry control STATE after the value and before the ref
   (#617, v0.31.0; `renderState` in snapshot.ts): `[checked]`,
   `[checked=mixed]`, `[pressed]`, `[selected]`, `[expanded]` /

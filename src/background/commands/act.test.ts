@@ -2733,6 +2733,66 @@ describe('input delivery', () => {
     expect(await suppressionEvidence(TAB)).toBeNull()
   })
 
+  it('blames an invisible target, not suppressed input, when a click on one is not delivered (#629)', async () => {
+    // The Entra "Pick an account" row: two ref clicks on an invisible twin
+    // of the visible control reported input_delivered "no" and were told
+    // the TAB was discarding input (navigate away, close the tab), while a
+    // coordinate click on the visible row worked first time.
+    setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
+    installCdpMock({ visible: false, deliveryCount: 0 })
+
+    const result = await execAct({ tab_id: TAB, action: 'click', ref: '@e1' })
+
+    expect(result.ok).toBe(false)
+    const data = result.data as { input_delivered?: string; target_invisible?: boolean }
+    expect(data.input_delivered).toBe('no')
+    expect(data.target_invisible).toBe(true)
+    expect(result.error).toMatch(/target is invisible/)
+    expect(result.error).toMatch(/re-read/i)
+    expect(result.error).toMatch(/coordinate/)
+    // The wrong recovery must not be offered at all: nothing here says the
+    // tab is broken.
+    expect(result.error).not.toMatch(/suppressed/)
+    expect(result.error).not.toMatch(/close the tab/)
+  })
+
+  it('does not mark the tab as swallowing input over an invisible target (#629)', async () => {
+    // chrome_health reads this store: stamping it here made a healthy tab
+    // report input_swallowed, a second wrong signal toward the same wrong
+    // recovery.
+    setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
+    installCdpMock({ visible: false, deliveryCount: 0 })
+
+    await execAct({ tab_id: TAB, action: 'click', ref: '@e1' })
+
+    expect(await suppressionEvidence(TAB)).toBeNull()
+  })
+
+  it('keeps an earlier real swallow on record when a later miss was only an invisible target (#629)', async () => {
+    // Not stamping is not the same as clearing: the invisible-target miss
+    // says nothing about the tab either way.
+    setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
+    installCdpMock({ deliveryCount: 0 })
+    await execAct({ tab_id: TAB, action: 'click', ref: '@e1' })
+    expect((await suppressionEvidence(TAB))?.action).toBe('click')
+
+    installCdpMock({ visible: false, deliveryCount: 0 })
+    await execAct({ tab_id: TAB, action: 'click', ref: '@e1' })
+
+    expect((await suppressionEvidence(TAB))?.action).toBe('click')
+  })
+
+  it('still names suppressed input when a VISIBLE target got no event (#629 control)', async () => {
+    setRefs(TAB, new Map([['e1', fpRef(100)]]), TAB_URL)
+    installCdpMock({ deliveryCount: 0 })
+
+    const result = await execAct({ tab_id: TAB, action: 'click', ref: '@e1' })
+
+    expect(result.ok).toBe(false)
+    expect(result.error).toMatch(/suppressed/)
+    expect(result.error).not.toMatch(/target is invisible/)
+  })
+
   it('stamps no evidence when delivery was merely unprovable', async () => {
     // "unknown" must not masquerade as observed suppression: the health read
     // would otherwise report a healthy tab as swallowing input.
