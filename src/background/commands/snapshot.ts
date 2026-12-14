@@ -158,8 +158,25 @@ function shouldKeep(node: AXNode, detail: 'interactive' | 'full' | 'minimal'): b
  * outside the quotes is ours; this is what keeps that true.
  */
 function escapeQuoted(s: string): string {
-  return s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+  return s
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(LINE_BREAKS, (c) => LINE_BREAK_ESCAPES[c] ?? `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`)
 }
+
+/**
+ * Every character a reader may treat as a line break, spelled out as an
+ * escape instead (#622 review). The tree is one node per LINE and its
+ * indentation is the only structure it carries, so a raw break inside a
+ * quoted name or value let page text start a line of its own: a multi-line
+ * textarea value, or a hostile label, could write `- button "Delete"
+ * [ref=@e3]` at column 0 and pass for a node, a frame header or a ref. The
+ * set is wider than `\n`: readers that split on Unicode line boundaries
+ * (Python's `splitlines`, for one) break on all of these.
+ */
+// eslint-disable-next-line no-control-regex
+const LINE_BREAKS = /[\n\r\u000b\u000c\u001c-\u001e\u0085\u2028\u2029]/g
+const LINE_BREAK_ESCAPES: Record<string, string> = { '\n': '\\n', '\r': '\\r' }
 
 /** The first `max` UTF-16 units of `s`, never ending on half a surrogate pair. */
 function cutText(s: string, max: number): string {
@@ -819,12 +836,12 @@ export async function execSnapshot(args: unknown): Promise<CommandResult> {
           .split('\n')
           .map((line) => `${pad}  ${line}`)
           .join('\n')
-        sections.push(`${pad}- iframe "${frameUrl}"${label}\n${indented}`)
+        sections.push(`${pad}- iframe "${escapeQuoted(frameUrl)}"${label}\n${indented}`)
         return true
       } catch {
         // One unreadable frame must not cost the whole page read. Visible in
         // the tree, but NOT counted as read.
-        sections.push(`${pad}- iframe "${frameUrl}"${label} [unreadable]`)
+        sections.push(`${pad}- iframe "${escapeQuoted(frameUrl)}"${label} [unreadable]`)
         return false
       }
     }

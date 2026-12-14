@@ -638,7 +638,14 @@ rosters and refusals can tell the two kinds apart. Consequences:
   marker means off" holds only for roles that always carry the property
   (checkbox, radio, switch). `escapeQuoted` escapes the BACKSLASH before
   the quote: with quotes alone, a label ending in a backslash closed our
-  quote and wrote its own `[checked]` or `[ref=@eN]` outside it. Traps: CDP sends `checked` and `pressed` as tristate
+  quote and wrote its own `[checked]` or `[ref=@eN]` outside it. It also
+  escapes every LINE BREAK (v0.36.0: newline, carriage return, U+2028/2029
+  and the other characters Python's `splitlines` breaks on), and frame
+  URLs in `- iframe "..."` headers go through it too: the tree is one node
+  per line with indentation as its only structure, so a raw break let a
+  textarea value write its own frame header or button line, and the
+  backend's `grep` filter reads structure from lines. Invariant: ONE NODE,
+  ONE LINE, the ref last on it. Traps: CDP sends `checked` and `pressed` as tristate
   STRINGS ("true" / "false" / "mixed"), so `propBool` reads nothing for
   them; `invalid` is a token that reads "false" on every valid field;
   with nothing focused the DOCUMENT is, so document roles never get
