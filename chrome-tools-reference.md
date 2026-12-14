@@ -147,8 +147,23 @@ Point a Chrome tab at a URL, or move through its history.
     When navigating to a URL, going nowhere is never reported as success. A
     navigation that never starts, or that starts and dies (a download URL, a
     canceled or blocked request), FAILS fast naming what happened, with the
-    tab's real URL in the payload. A download URL can still put the file in
-    the user's browser, so confirm with the user before navigating to one.
+    tab's real URL in the payload. A URL that is a file rather than a page
+    is the exception: the browser downloads it, the tab stays on the page it
+    was on, and the call SUCCEEDS with "navigated": false and "downloads"
+    listing the file (suggested_filename, state, bytes). The tab's @e refs
+    are cleared all the same, so re-read before acting on it. That needs
+    extension 0.38 or later and a tab the browser session is still attached
+    to (one this turn has read or acted on; the session ends with the turn,
+    or about 2 minutes after the last command that touched the tab),
+    because the download is seen through that session. Without one the
+    call still fails as a navigation that never
+    arrived; when the failure says the server answered 2xx, or carries
+    "http_status" 200, the file is most likely downloading, so do NOT
+    navigate again to retry (that downloads it twice). Either way the file
+    lands in the Downloads folder of the machine the browser runs on (or
+    wherever that browser asks its user to save), not in this workspace. A
+    download URL puts a file on the user's machine, so
+    confirm with the user before navigating to one.
     A slow site that has genuinely started
     stays a success with "complete": false and "navigation_pending" naming
     the destination still in flight; give it a moment and read the page.
@@ -931,6 +946,14 @@ Do one thing to a Chrome page: click, type, choose, scroll, drag, wait.
     means a real click was tried and the state was then set directly (only
     ever on a real checkbox or radio input). On one checkbox that is a
     routine fixup; as a pattern across actions, the tab is dropping input.
+    From extension 0.38 the result says which: "input_delivered": "yes"
+    beside it means the click arrived and the control ignored it, while
+    "no" (with "synthetic_reason": "the real click never reached the page"
+    and a note) means the tab dropped it, so the box is set but the next
+    click or key on this tab is likely to fail the same way. A third
+    reason, "the control has no position to click, so no click was sent",
+    is a real input the page keeps undisplayed under its own styling: no
+    click was tried and nothing about the tab is implied.
 
     check and uncheck set a two-state control to the state you name and send
     nothing when it already stands that way, so they are safe to repeat
@@ -948,7 +971,11 @@ Do one thing to a Chrome page: click, type, choose, scroll, drag, wait.
     re-read and retry). A custom control whose click went in but whose
     state did not move FAILS with "state_unchanged": true and "checked"
     saying what it reads, nothing forced; only a real input is ever set
-    directly (the "synthetic" case above). When the result cannot be read at
+    directly (the "synthetic" case above). From extension 0.38 check and
+    uncheck report "input_delivered" like a click does, so a click (or the
+    keyboard route's Space) that never reached the page fails as undelivered
+    input, with the tab recovery below, instead of as a control that would
+    not change. When the result cannot be read at
     all, because the page navigated with the click or the control vanished
     (a checkable menu item whose menu closes), the call succeeds with
     "state_unverified" and NO "checked", and a note says to re-read: treat
@@ -965,7 +992,9 @@ Do one thing to a Chrome page: click, type, choose, scroll, drag, wait.
     the page actually received anything.
 
     If nothing arrived, this call FAILS rather than reporting a success you
-    would have to inspect. Believe the failure and do not reload: the recovery
+    would have to inspect (one exception, described above: check or uncheck
+    on a real checkbox or radio, which is then set directly, succeeds, and
+    says so). Believe the failure and do not reload: the recovery
     is to navigate the tab elsewhere, and to close it if input is still not
     delivered after that. Note the suppression can OUTLIVE the dialog that
     caused it, so seeing a clean page is not evidence the tab is healthy.
@@ -1078,6 +1107,32 @@ Do one thing to a Chrome page: click, type, choose, scroll, drag, wait.
     (the watch died with the document; the navigation is the reaction),
     hover and scroll (no delivery probe), a document the probe could not
     arm in, or a budget that died before the read.
+    "downloads" lists what the action started downloading (extension 0.38
+    or later): each entry has "url", "suggested_filename" where the browser
+    proposed one, "state" ("in_progress", "completed", "canceled", or
+    "unknown" once the browser session that watched it has ended), and
+    "received_bytes" / "total_bytes" where known; "frame" names the embedded
+    frame that started it, "url_chars" the full length of a URL that was
+    cut, and "downloads_total" appears when more than five began. A
+    download is the action WORKING: a completed file is in the Downloads
+    folder of the machine the browser runs on, or wherever that browser
+    asks its user to save (not this workspace; the saved path is not
+    reported), so do not repeat the action to "retry" it. "canceled" is the
+    exception: the user or a browser policy stopped it and nothing was
+    saved, so repeating is how to try again. A download is joined to a
+    call by TIME (it began while the call ran), so a slow export an earlier
+    action started can show up here. When a link's page load becomes a
+    download, Chrome cancels that request; it is left OUT of
+    failed_requests because it is the download, not a failure. A download
+    that begins after this call returned is not in its result:
+    chrome_health lists the tab's recent downloads, and there an entry
+    that stays "in_progress" while its "updated_age_ms" keeps growing has
+    stalled. Not seen at all: a link that opens a NEW TAB and downloads
+    there (the browser closes that tab again; nothing is reported on this
+    one, so ask the user to check their downloads). An older
+    extension reports no "downloads" and lists that canceled request as a
+    same-origin failure, so there a canceled Document request with a 2xx
+    status after a click on an export or download link is the download.
     Each failed_requests entry carries "same_origin" where it can be judged,
     and the capped list is ranked so a broken first-party POST is never
     crowded out by third-party telemetry beacons; weigh same-origin data
@@ -1167,10 +1222,13 @@ Do one thing to a Chrome page: click, type, choose, scroll, drag, wait.
     the box was then toggled behind it and the overlay is still up for
     whatever you do next. When the attempt does not work the call fails with
     "keyboard_tried" saying how it ended, and nothing is forced. Read
-    "input" on that failure before retrying: "trusted" means a Space key DID
-    reach the page ("unchanged": the control ignored it; "strayed": focus had
-    moved, so it may have hit something else; "unknown": the state could not
-    be read back), so re-read the page first, while "none" means nothing was
+    "input" on that failure before retrying: "trusted" means a Space key was
+    SENT ("unchanged": the control ignored it; "strayed": focus had moved,
+    so it may have hit something else; "unknown": the state could not be
+    read back), so re-read the page first, and from extension 0.38
+    "input_delivered" beside it says whether the key arrived ("no" fails as
+    undelivered input, with the tab recovery, rather than with this
+    refusal), while "none" means nothing was
     sent ("unfocusable": something in front holds focus, dismiss it;
     "not_focusable": the control is outside the tab order or cannot take
     focus, so the keyboard is not a route; "budget": the call ran out of
@@ -1596,7 +1654,11 @@ Read the network requests a Chrome tab made, with status codes.
     did not take. Cross-origin iframe requests are captured too, attributed
     with "frame": "<origin>". The values of credential-bearing URL parameters
     (session and OAuth tokens, signatures, API keys) are masked as "***"; the
-    parameter names and the rest of each URL are as the page sent them.
+    parameter names and the rest of each URL are as the page sent them. A
+    request marked "download": true became a file download (extension 0.38
+    or later): its "error": "canceled" is how the browser hands a page load
+    over to a download, so it is not a failure and only_failures leaves it
+    out.
 
     It is not continuous, and the gaps are flagged rather than left to look
     like silence. A first read of a tab attaches it, so nothing was captured
@@ -1733,8 +1795,17 @@ One read that says whether a Chrome tab is healthy and what state it is in.
     something drives the tab; the same field on a console/network read
     measures the lapse that read just ended); any standing dialog
     (answer it with chrome_dialog), recently auto-resolved dialog, or
-    intercepted file chooser; a navigation still in flight or the last one
-    that died; the last main-frame HTTP status when the page-status grant is
+    intercepted file chooser; "downloads", the last five downloads the tab
+    started while this extension worker watched (extension 0.38 or later),
+    each with url, suggested_filename, state, bytes and ages, which is where
+    a slow export that began after its click returned shows up, and where
+    "in_progress" becomes "completed" (state "unknown" means the watching
+    stopped when the browser session ended, not that the download failed;
+    the file lands in the Downloads folder of the machine the browser runs
+    on); a navigation still in flight or the last one
+    that died ("became_download": true on that one means a download began
+    at the same moment, which is what the browser's abort of a file URL
+    looks like, not a failure); the last main-frame HTTP status when the page-status grant is
     on (absent means unknown, never OK); how many refs are held and minted
     (refs survive worker recycles; a navigation invalidates them); when the
     tab was last driven and by which command (the WIRE name, and a note
