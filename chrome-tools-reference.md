@@ -928,9 +928,35 @@ Do one thing to a Chrome page: click, type, choose, scroll, drag, wait.
     nothing specific was clicked; when you meant a link or button, act on
     that element's own ref instead. Another: on check/uncheck,
     "synthetic_reason": "the real click did not change the control state"
-    means a real click was tried and the state was then set directly. On
-    one checkbox that is a routine fixup; as a pattern across actions, the
-    tab is dropping input.
+    means a real click was tried and the state was then set directly (only
+    ever on a real checkbox or radio input). On one checkbox that is a
+    routine fixup; as a pattern across actions, the tab is dropping input.
+
+    check and uncheck set a two-state control to the state you name and send
+    nothing when it already stands that way, so they are safe to repeat
+    where a click would toggle it back. They work on anything the browser
+    reports a state for: a real checkbox or radio, an ARIA checkbox, switch
+    or radio, and a toggle button (the "[checked]", "[checked=mixed]" and
+    "[pressed]" markers in a page read are that same reading). The result
+    carries "checked", the state afterwards, beside "previous_value". What
+    they refuse, each with nothing sent and "refused" naming why: an element
+    that reports no such state (a label, a wrapper, a styled div with no
+    role: "no_checked_state", because a click there could as easily flip it
+    the wrong way, so target the real control or use click and re-read);
+    uncheck on a selected radio ("radio_uncheck": check the option you want
+    instead); a state that could not be read just then ("state_unread":
+    re-read and retry). A custom control whose click went in but whose
+    state did not move FAILS with "state_unchanged": true and "checked"
+    saying what it reads, nothing forced; only a real input is ever set
+    directly (the "synthetic" case above). When the result cannot be read at
+    all, because the page navigated with the click or the control vanished
+    (a checkable menu item whose menu closes), the call succeeds with
+    "state_unverified" and NO "checked", and a note says to re-read: treat
+    that as unknown, not as done. A partly checked (mixed) control gets one
+    extra press when the first lands on the other state ("presses": 2). All
+    of this needs extension 0.37 or later: an older one judged every target
+    as a real input, so a note follows its result and, on a custom control,
+    the marker in a re-read is the evidence, not the "ok".
 
     Going in at browser level is not the same as arriving: the browser can
     discard the event after accepting it, which is what happens on a tab held by
@@ -1127,12 +1153,16 @@ Do one thing to a Chrome page: click, type, choose, scroll, drag, wait.
     click anyway, because editors route a click on their visible surface to
     their real input themselves; the result then carries `clicked_through`
     naming the surface, verified by focus having landed in the target, or an
-    honest failure if it did not. A check or uncheck on a real checkbox or
-    radio input is toggled by KEYBOARD instead (the control is focused and
-    sent a real Space key press), because the usual cover there is the
-    checkbox's own styling drawn over it: the result then carries
-    "keyboard_fallback": true beside "intercepted_by", and it succeeded only
-    if the control's state really changed. "intercepted_by" names what was
+    honest failure if it did not. A check or uncheck is done by KEYBOARD
+    instead (the control is focused and sent a real Space key press),
+    because the usual cover there is the checkbox's own styling drawn over
+    it, and the same goes for one hidden with pointer-events: none under
+    its label (that success also carries "pointer_events_none": true, since
+    a control switched off by styling looks the same): the result then
+    carries "keyboard_fallback": true beside "intercepted_by", and it
+    succeeded only if the control's state really changed. The keyboard goes
+    only where a keyboard user could: a control outside the tab order gets
+    no key. "intercepted_by" names what was
     in the way, and that may be a REAL overlay (a banner, a sticky header):
     the box was then toggled behind it and the overlay is still up for
     whatever you do next. When the attempt does not work the call fails with
@@ -1141,14 +1171,17 @@ Do one thing to a Chrome page: click, type, choose, scroll, drag, wait.
     reach the page ("unchanged": the control ignored it; "strayed": focus had
     moved, so it may have hit something else; "unknown": the state could not
     be read back), so re-read the page first, while "none" means nothing was
-    sent ("unfocusable": something in front holds focus; "budget": the call
-    ran out of time first, safe to retry). Any other target,
-    a custom checkbox that is not a real input included, is refused with the
-    blocker named and, where one can be worked out, the exact coordinate:
-    dismiss a real overlay and retry, or, when the blocker is the target's
-    own widget (a styled control), click that coordinate deliberately. (The
-    keyboard route needs extension 0.36 or later; an older one refuses a
-    covered check the same way it refuses a click.)
+    sent ("unfocusable": something in front holds focus, dismiss it;
+    "not_focusable": the control is outside the tab order or cannot take
+    focus, so the keyboard is not a route; "budget": the call ran out of
+    time first, safe to retry). A coordinate offered after a key went in was
+    measured after it, since an unanswered Space can scroll the page. Any other covered target is
+    refused with the blocker named and, where one can be worked out, the
+    exact coordinate: dismiss a real overlay and retry, or, when the blocker
+    is the target's own widget (a styled control), click that coordinate
+    deliberately. (The keyboard route needs extension 0.36 or later for a
+    covered real input, 0.37 for a custom control or a pointer-events: none
+    one; an older build refuses those the way it refuses a click.)
 
     Three more refusals come BEFORE anything is dispatched, each naming the
     state it found rather than letting it surface as a mystery. A target the
@@ -1159,7 +1192,11 @@ Do one thing to a Chrome page: click, type, choose, scroll, drag, wait.
     with "refused": "pointer_events_none", which is NOT an overlay to
     dismiss: the element cannot take a click where it stands, and the
     message names what the click would have hit instead. All three sent
-    nothing, so nothing needs undoing. They read the element itself, which
+    nothing, so nothing needs undoing (the one exception: a check or uncheck
+    on a pointer-events: none target tries the keyboard first, as above;
+    when a key did go in, its failure carries "pointer_events_none": true
+    and "input": "trusted" in place of "refused"). They read the element
+    itself, which
     every ref and selector target gets; only a bare coordinate, having no
     element to read, goes unchecked.
 
