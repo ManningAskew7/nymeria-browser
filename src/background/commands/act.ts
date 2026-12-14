@@ -39,6 +39,7 @@ import {
   focusElement,
   focusLandedIn,
   holdsFocus,
+  nativeCheckable,
   HIT_TEST_FN,
   hitTest,
   InputBudgetExhausted,
@@ -1163,23 +1164,56 @@ function coveredPointError(
   point: { x: number; y: number } | null,
   keyboard?: KeyboardToggle,
 ): string {
+  // What the keyboard attempt did, said after the exits. Each outcome that
+  // SENT a key says so: a retry after an unseen toggle would toggle it back.
   const tried =
     keyboard === 'unfocusable'
-      ? ' Keyboard activation was tried first (focus the control, press Space), but ' +
-        'the control would not take focus, so no key was sent and nothing changed.'
+      ? ' Keyboard activation was tried first (focus the control, then Space), but ' +
+        'the control did not end up holding focus, so no key was sent and its state ' +
+        'was not changed. Something in front of it is usually holding focus (a ' +
+        'dialog, an overlay).'
       : keyboard === 'unchanged'
         ? ' Keyboard activation was tried first: the control took focus and a Space ' +
-          'key was sent to it, but its state did not change. Nothing was forced.'
-        : ''
+          'key was sent to it, but its state did not change, so this control does ' +
+          'not toggle from the keyboard. Nothing was forced.'
+        : keyboard === 'strayed'
+          ? ' Keyboard activation was tried first and a Space key WAS sent, but focus ' +
+            'had left the control around the key press, so the key may have landed ' +
+            'on another element. Re-read the page before doing anything else.'
+          : keyboard === 'unknown'
+            ? ' Keyboard activation was tried first and a Space key WAS sent, but the ' +
+              "control's state could not be read back, so whether it changed is " +
+              'UNKNOWN. Re-read the page to see its state before retrying: a retry ' +
+              'on a control that did change would change it back.'
+            : keyboard === 'budget'
+              ? " Keyboard activation was not finished: the command's time budget ran " +
+                'out before a key was sent, so its state was not changed. Retry.'
+              : ''
   let override: string
-  if (!point && keyboard) {
+  if (!point && keyboard === 'not_native') {
+    // Not attempted here (its state cannot be read back), so the keyboard
+    // is a real exit for the agent to take.
     override =
-      'a coordinate cannot reach it here, so re-read the page and, if the covering ' +
-      "element or the control's label has an @ref of its own, click that; otherwise " +
-      'reach the control the way a keyboard user does: action="key" with value "Tab" ' +
-      'on the @ref of the field just before it (repeat "Tab" with no ref until a ' +
-      're-read shows the control [focused]), then action="key" with value "Space" ' +
-      'and no ref, and re-read to confirm its state changed'
+      'no coordinate could be worked out for it here, so re-read the page and, if ' +
+      "the covering element or the control's label has an @ref of its own, click " +
+      'that; otherwise reach the control the way a keyboard user does: ' +
+      'action="key" with value "Tab" on the @ref of the field just before it ' +
+      '(repeat "Tab" with no ref until a re-read shows the control [focused]), then ' +
+      'action="key" with value "Space" and no ref, and re-read to confirm its ' +
+      'state changed'
+  } else if (!point && keyboard === 'unfocusable') {
+    override =
+      'no coordinate could be worked out for it here, so the way forward is ' +
+      'whatever stands in front of it: re-read the page, dismiss the dialog or ' +
+      'overlay that is holding focus, and retry'
+  } else if (!point && keyboard) {
+    // The keyboard was tried and is spent, a coordinate cannot be taught,
+    // and check takes no coordinate anyway: name what is left, honestly.
+    override =
+      'no coordinate could be worked out for it here, so re-read the page and, if ' +
+      "the covering element or the control's label has an @ref of its own, click " +
+      'that. If neither does, this tool has no route left to this control: say so ' +
+      'to the user rather than retrying'
   } else if (!point) {
     override =
       're-read the page and target the covering element by its own @ref ' +
@@ -1207,8 +1241,26 @@ function coveredPointError(
   )
 }
 
-/** How a covered check/uncheck's keyboard attempt ended (#621). */
-type KeyboardToggle = 'changed' | 'unchanged' | 'unfocusable'
+/**
+ * How a covered check/uncheck's keyboard attempt ended (#621).
+ *
+ * `changed` is the one success. The outcomes that SENT a key are `unchanged`
+ * (still focused, state the same), `strayed` (focus had left the control, so
+ * the key may have gone elsewhere) and `unknown` (no read-back). The ones
+ * that sent NOTHING are `unfocusable`, `budget` and `not_native` (never
+ * attempted: see `keyboardToggle`).
+ */
+type KeyboardToggle =
+  | 'changed'
+  | 'unchanged'
+  | 'strayed'
+  | 'unknown'
+  | 'unfocusable'
+  | 'budget'
+  | 'not_native'
+
+/** Whether an attempt that did not succeed put a key into the page. */
+const KEY_WAS_SENT: ReadonlySet<KeyboardToggle> = new Set(['unchanged', 'strayed', 'unknown'])
 
 /**
  * Toggle a checkbox or radio the way a keyboard user does: focus it, press
@@ -1216,37 +1268,65 @@ type KeyboardToggle = 'changed' | 'unchanged' | 'unfocusable'
  * SIBLING (the standard styled checkbox: a real input under a drawn div),
  * which the hit test cannot tell from a genuine overlay.
  *
+ * NATIVE inputs only. The verdict is the state read-back, and `readValue`
+ * reads `this.checked`: on an ARIA checkbox (a div or button with
+ * role=checkbox/switch) Space DOES toggle, the read-back cannot see it, and
+ * the attempt would report "did not change" over a control it just changed
+ * (review catch). Those keep the plain refusal, with the keyboard named as
+ * an exit the agent can still take.
+ *
  * The key goes in only when the control ITSELF holds focus. Focus that
  * landed elsewhere (an inert subtree, a modal's focus trap) would aim the
- * Space at whatever did take it, and a Space on a focused submit button is a
- * submit. The state read-back is the verdict; nothing is ever forced here,
- * for the reason the covered refusal exists: a forced property skips the
- * page's own handlers.
+ * Space at whatever did take it. Focus is read again after the key, because
+ * the check and the key are separate round trips and a deferred refocus can
+ * move it between them. Nothing is ever forced here, for the reason the
+ * covered refusal exists: a forced property skips the page's own handlers.
+ *
+ * Session-layer failures (`CdpCallTimeout`, `TabUnusable`) RETHROW, like
+ * everywhere else in this file: a focus handler that raises a dialog hangs
+ * `DOM.focus`, and "would not take focus" would hide the dialog.
  */
 async function keyboardToggle(
   session: Cdp,
   objectId: string,
   want: boolean,
+  deadline: number | null,
 ): Promise<KeyboardToggle> {
+  const sessionFailure = (e: unknown) => e instanceof CdpCallTimeout || e instanceof TabUnusable
+  try {
+    if (!(await nativeCheckable(session, objectId))) return 'not_native'
+  } catch (e) {
+    if (sessionFailure(e)) throw e
+    return 'not_native'
+  }
+  if (budgetSpent(deadline)) return 'budget'
   try {
     await focusElement(session, objectId)
-  } catch {
+  } catch (e) {
+    if (sessionFailure(e)) throw e
     return 'unfocusable'
   }
-  let focused = false
-  try {
-    focused = await holdsFocus(session, objectId)
-  } catch {
-    focused = false
+  const focused = async (): Promise<boolean> => {
+    try {
+      return await holdsFocus(session, objectId)
+    } catch (e) {
+      if (sessionFailure(e)) throw e
+      return false
+    }
   }
-  if (!focused) return 'unfocusable'
+  if (!(await focused())) return 'unfocusable'
+  if (budgetSpent(deadline)) return 'budget'
   // No modifiers, whatever the act carried: a chord presses the key without
   // entering its character, and it is the character that toggles.
   await dispatchKey(session, 'Space')
   // Deadlined like the click path's read-back, and for its reason: a key
   // that raises a dialog suspends the renderer this read would queue behind.
   const now = await ackWithinDeadline(readValue(session, objectId))
-  return now === String(want) ? 'changed' : 'unchanged'
+  if (now === String(want)) return 'changed'
+  // `readValue` answers null only when the read itself failed (a native
+  // input always has a `checked`), and that is not "did not change".
+  if (now === null) return 'unknown'
+  return (await focused()) ? 'unchanged' : 'strayed'
 }
 
 /**
@@ -4241,11 +4321,18 @@ export async function execAct(args: unknown, ctx?: ExecContext): Promise<Command
               // the refusal's exits exist. A person tabs to it and presses
               // Space; try that before refusing. Never the force path: that
               // one skips the page's handlers, which is why covered refuses.
-              const toggled = await keyboardToggle(elementSession, objectId, want)
+              const toggled = await keyboardToggle(
+                elementSession,
+                objectId,
+                want,
+                budgetDeadline,
+              )
               if (toggled === 'changed') {
                 inputMode = 'trusted'
                 extra.keyboard_fallback = true
                 extra.intercepted_by = ht.blocker ?? null
+                // The Space carried none: say so rather than drop them unseen.
+                if (modifiers !== 0) extra.modifiers_ignored = true
                 break
               }
               if (teachPoint) dropViewportStamp(tabId)
@@ -4259,9 +4346,10 @@ export async function execAct(args: unknown, ctx?: ExecContext): Promise<Command
                   ...(teachPoint
                     ? { click_point: [Math.round(teachPoint.x), Math.round(teachPoint.y)] }
                     : {}),
-                  keyboard_tried: toggled,
-                  // A Space did reach the page in the unchanged case.
-                  input: toggled === 'unchanged' ? 'trusted' : 'none',
+                  // Absent when the keyboard was never attempted.
+                  ...(toggled === 'not_native' ? {} : { keyboard_tried: toggled }),
+                  // "trusted" exactly when a Space did reach the page.
+                  input: KEY_WAS_SENT.has(toggled) ? 'trusted' : 'none',
                 },
               }
             }

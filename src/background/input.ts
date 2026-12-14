@@ -572,12 +572,27 @@ export const FOCUS_LANDED_FN = `function(){
 
 /** In-page body of `holdsFocus`: is focus on EXACTLY this element? Stricter
  *  than `FOCUS_LANDED_FN` on purpose: a key sent after this check activates
- *  whatever holds focus, so a wrapper or a descendant holding it is a miss. */
+ *  whatever holds focus, so a wrapper or a light-DOM descendant holding it
+ *  is a miss. (A shadow HOST whose focus sits inside its own shadow root
+ *  still answers true: its root reports the host as active. Not reachable
+ *  from the one caller, which only asks about native inputs.) */
 export const HOLDS_FOCUS_FN = `function(){
   const root = typeof this.getRootNode === 'function' ? this.getRootNode() : document;
   const a = (root && root.activeElement) || document.activeElement;
   return a === this;
 }`
+
+/** In-page body of `nativeCheckable`: a real checkbox or radio input, the
+ *  only controls whose state the act layer can read back (`this.checked`). */
+export const NATIVE_CHECKABLE_FN = `function(){
+  const t = typeof this.type === 'string' ? this.type.toLowerCase() : '';
+  return this.tagName === 'INPUT' && (t === 'checkbox' || t === 'radio');
+}`
+
+/** Is this a native checkbox or radio input? */
+export async function nativeCheckable(target: Cdp, objectId: string): Promise<boolean> {
+  return (await callOn<boolean>(target, objectId, NATIVE_CHECKABLE_FN)) === true
+}
 
 /** Does this element itself hold focus (not something around or inside it)? */
 export async function holdsFocus(target: Cdp, objectId: string): Promise<boolean> {

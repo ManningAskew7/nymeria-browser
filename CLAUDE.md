@@ -568,17 +568,36 @@ rosters and refusals can tell the two kinds apart. Consequences:
   old refusal named exits that do not exist inside a frame (the cover's own
   ref on a static div, a coordinate the verb does not take). Now the control
   is focused and sent a trusted Space; the state read-back is the verdict and
-  the result carries `keyboard_fallback: true` plus `intercepted_by`. Traps:
-  the key goes in ONLY when the control itself holds focus (`holdsFocus`,
-  strict equality, unlike `focusLandedIn`: a Space aimed at whatever a focus
-  trap handed focus to can be a submit); nothing is ever forced on this
-  branch (a forced property skips the page's handlers, which is the reason
-  covered refuses at all); a failed attempt reports `keyboard_tried`
-  (`unfocusable` or `unchanged`) and `input: "trusted"` only when a key
-  really went in; the viewport stamp is dropped only on exits that TEACH a
-  coordinate, so a keyboard success leaves it standing. `readValue` knows
-  native checkboxes and radios only: an ARIA checkbox on a div still takes
-  the refusal.
+  the result carries `keyboard_fallback: true` plus `intercepted_by`. Traps,
+  most of them review catches:
+  - NATIVE checkbox and radio inputs only (`nativeCheckable`). An ARIA
+    checkbox toggles on Space but keeps its state in `aria-checked`, which
+    `readValue` does not read, so the attempt would change it and report
+    "did not change"; those keep the plain refusal (`not_native`, no key,
+    no `keyboard_tried`), whose copy offers the keyboard as an exit the
+    agent can still take.
+  - The key goes in ONLY when the control itself holds focus (`holdsFocus`,
+    strict equality, unlike `focusLandedIn`: a Space aimed at whatever a
+    focus trap handed focus to lands on that instead), and focus is read
+    AGAIN after the key, since the check and the key are separate round
+    trips (`strayed`).
+  - Outcomes that sent a key say so (`unchanged`, `strayed`, `unknown` with
+    `input: "trusted"`); the ones that sent nothing are `unfocusable` and
+    `budget` (`input: "none"`). A null read-back is `unknown`, never "did
+    not change": a retry on a box that changed changes it back.
+  - `CdpCallTimeout` and `TabUnusable` RETHROW out of every step. A focus
+    handler that raises a dialog hangs `DOM.focus`; swallowed, that read as
+    "would not take focus" and the dialog was never named.
+  - Nothing is ever forced on this branch (a forced property skips the
+    page's handlers, which is the reason covered refuses at all).
+  - The no-coordinate refusal copy depends on the outcome and never offers
+    the gesture that just failed: the Tab-then-Space route is named only
+    for `not_native`, where it was not tried.
+  - The viewport stamp is dropped only on exits that TEACH a coordinate, so
+    a keyboard success leaves it standing.
+  - Left alone, filed in the backend backlog: the pointer-events-none branch
+    of the same verb gets no keyboard attempt, and the verb's own read-back
+    and force path are blind to ARIA state.
 - A FIXED PAUSE is `action: "wait"` with `hold_ms` (#620, v0.35.0), capped
   at 10 s (`MAX_HOLD_MS`; `batch.ts` hand-copies it as `HOLD_CAP_MS`). A
   bare wait is a settle and returns at the first quiet moment, so before

@@ -189,8 +189,15 @@ interface MockOptions {
   focusLanded?: boolean
   /** Thrown by the focus read, to model a context destroyed by a navigation. */
   focusReadThrows?: string
-  /** Thrown by `DOM.focus`, to model an element that cannot take focus. */
+  /** Thrown by `DOM.focus`, to model an element that cannot take focus.
+   *  'timeout' throws a `CdpCallTimeout` (a focus handler that hung it). */
   domFocusThrows?: string
+  /** false models a target that is not a native checkbox or radio (#621). */
+  nativeCheckable?: boolean
+  /** What the focus read answers once a KEY event has gone in: false models
+   *  focus that left the control around the key press. Defaults to
+   *  `focusLanded`. */
+  focusAfterKey?: boolean
   /** What the value read answers once a KEY event has gone in (#621): models
    *  a checkbox that a Space press toggles. Unset means keys change nothing. */
   valueAfterKey?: string | null
@@ -271,6 +278,7 @@ function installCdpMock(opts: MockOptions = {}) {
     focusLanded = true,
     focusReadThrows,
     domFocusThrows,
+    nativeCheckable = true,
     selectorResult,
     matchCount,
     matchCountCapped,
@@ -305,7 +313,10 @@ function installCdpMock(opts: MockOptions = {}) {
     if (rendererHangs && RENDERER_BOUND.has(method)) return new Promise<never>(() => {})
     // Recorded BEFORE the ack-hang return, so combining this with
     // `rendererHangsAfterDispatch` models what it reads as.
-    if (method === 'DOM.focus' && domFocusThrows) throw new Error(domFocusThrows)
+    if (method === 'DOM.focus' && domFocusThrows) {
+      if (domFocusThrows === 'timeout') throw new CdpCallTimeout('DOM.focus', 15_000)
+      throw new Error(domFocusThrows)
+    }
     if (method.startsWith('Input.')) {
       dispatched = true
       inputEvents += 1
@@ -385,9 +396,11 @@ function installCdpMock(opts: MockOptions = {}) {
       }
       if (fn.includes('const isFile =')) return { result: { value: isFileInput } }
       if (fn.includes('isContentEditable')) return { result: { value: textEntry } }
+      if (fn.includes("t === 'checkbox'")) return { result: { value: nativeCheckable } }
       if (fn.includes('activeElement')) {
         if (focusReadThrows) throw new Error(focusReadThrows)
-        return { result: { value: focusLanded } }
+        const after = keyEvents > 0 && opts.focusAfterKey !== undefined
+        return { result: { value: after ? opts.focusAfterKey : focusLanded } }
       }
       if (fn.includes('elementFromPoint')) return { result: { value: hit } }
       if (fn.includes('isConnected')) {
@@ -2490,7 +2503,7 @@ describe('execAct target resolution', () => {
     expect(result.ok).toBe(false)
     expect(result.error).toMatch(/covered by div\.cookie-banner/)
     expect(result.error).toMatch(/Space/)
-    expect(result.error).toMatch(/did not change/)
+    expect(result.error).toMatch(/does not toggle from the keyboard/)
     const data = result.data as Record<string, unknown>
     expect(data.keyboard_tried).toBe('unchanged')
     // A key DID reach the page: the payload must not claim nothing was sent.
@@ -2502,7 +2515,11 @@ describe('execAct target resolution', () => {
     // Focus landing somewhere else (an inert subtree, a focus trap in a
     // modal) would aim the Space at whatever DID take it: a submit button,
     // say. No key goes anywhere unless the control itself holds focus.
-    for (const opts of [{ focusLanded: false }, { domFocusThrows: 'Element is not focusable' }]) {
+    for (const opts of [
+      { focusLanded: false },
+      { domFocusThrows: 'Element is not focusable' },
+      { focusReadThrows: 'Cannot find context with specified id' },
+    ]) {
       const mock = installCdpMock({
         hit: { hit: false, blocker: 'div.modal-backdrop' },
         value: 'false',
@@ -2516,7 +2533,8 @@ describe('execAct target resolution', () => {
       expect(result.ok).toBe(false)
       expect(keyEventsOf(mock), 'no key without focus on the control').toHaveLength(0)
       expect(result.error).toMatch(/covered by div\.modal-backdrop/)
-      expect(result.error).toMatch(/would not take focus/)
+      expect(result.error).toMatch(/did not end up holding focus/)
+      expect(result.error).toMatch(/no key was sent/)
       const data = result.data as Record<string, unknown>
       expect(data.keyboard_tried).toBe('unfocusable')
       expect(data.input).toBe('none')
@@ -2524,17 +2542,160 @@ describe('execAct target resolution', () => {
     }
   })
 
-  it('names only exits that exist when a covered check has no coordinate to teach (#621)', () => {
-    // Inside a frame a coordinate cannot reach the control, a static
-    // covering div mints no ref, and check takes no coordinate: the old copy
-    // named all three. What is left is the keyboard, from a neighbour.
-    const error = __test.coveredPointError('check', '@e9', 'div.labelCss-170', null, 'unchanged')
+  it('sends no key to a covered control that is not a native checkbox or radio', async () => {
+    // An ARIA checkbox (a div or button with role=checkbox) DOES toggle on
+    // Space, but its state is not `this.checked`, so the read-back cannot see
+    // the change: the attempt would toggle it and then report "did not
+    // change", and the agent's retry would toggle it back. Never attempted.
+    const mock = installCdpMock({
+      hit: { hit: false, blocker: 'div.cookie-banner' },
+      value: 'Dark mode',
+      nativeCheckable: false,
+    })
+    setRefs(TAB, new Map([['e1', fpRef(77)]]), TAB_URL)
 
-    expect(error).not.toMatch(/by its own @ref/)
-    expect(error).not.toMatch(/coordinate=\[/)
-    expect(error).toMatch(/action="key"/)
-    expect(error).toMatch(/Tab/)
-    expect(error).toMatch(/Space/)
+    const result = await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+
+    expect(result.ok).toBe(false)
+    expect(keyEventsOf(mock), 'no key to a control whose state cannot be read').toHaveLength(0)
+    expect(methodsOf(mock)).not.toContain('DOM.focus')
+    expect(result.error).toMatch(/covered by div\.cookie-banner/)
+    // Nothing was tried, so the copy must not say anything was.
+    expect(result.error).not.toMatch(/Keyboard activation was/)
+    const data = result.data as Record<string, unknown>
+    expect('keyboard_tried' in data).toBe(false)
+    expect(data.input).toBe('none')
+    expect(forcedChecked(mock)).toBe(false)
+  })
+
+  it('says the state is UNKNOWN when the read-back after the key fails', async () => {
+    // "Did not change" invites a retry, and a retry on a box that DID change
+    // changes it back.
+    const mock = installCdpMock({
+      hit: { hit: false, blocker: 'span.styled-box' },
+      value: 'false',
+      valueAfterKey: null,
+    })
+    setRefs(TAB, new Map([['e1', fpRef(77)]]), TAB_URL)
+
+    const result = await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+
+    expect(result.ok).toBe(false)
+    expect(keyEventsOf(mock)).toHaveLength(2)
+    expect(result.error).toMatch(/UNKNOWN/)
+    expect(result.error).not.toMatch(/did not change/)
+    const data = result.data as Record<string, unknown>
+    expect(data.keyboard_tried).toBe('unknown')
+    expect(data.input).toBe('trusted')
+  })
+
+  it('says the key may have landed elsewhere when focus left the control around it', async () => {
+    // The focus check and the key are separate round trips: a deferred
+    // refocus (a blur handler, a modal opening) can move focus between them.
+    installCdpMock({
+      hit: { hit: false, blocker: 'span.styled-box' },
+      value: 'false',
+      focusAfterKey: false,
+    })
+    setRefs(TAB, new Map([['e1', fpRef(77)]]), TAB_URL)
+
+    const result = await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+
+    expect(result.ok).toBe(false)
+    expect(result.error).toMatch(/may have landed on another element/)
+    expect(result.error).not.toMatch(/does not toggle from the keyboard/)
+    const data = result.data as Record<string, unknown>
+    expect(data.keyboard_tried).toBe('strayed')
+    expect(data.input).toBe('trusted')
+  })
+
+  it('does not call a hung focus "would not take focus": the session failure propagates', async () => {
+    // A focus handler that raises a dialog hangs DOM.focus for the whole CDP
+    // deadline. Swallowed, that read as an unfocusable control and the
+    // dialog was never named.
+    const mock = installCdpMock({
+      hit: { hit: false, blocker: 'span.styled-box' },
+      value: 'false',
+      domFocusThrows: 'timeout',
+    })
+    setRefs(TAB, new Map([['e1', fpRef(77)]]), TAB_URL)
+
+    const result = await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+
+    expect(result.ok).toBe(false)
+    expect(keyEventsOf(mock)).toHaveLength(0)
+    expect(String(result.error)).not.toMatch(/holding focus/)
+    expect((result.data as Record<string, unknown> | undefined)?.keyboard_tried).toBeUndefined()
+  })
+
+  it('reports a Space whose ack never came as a stalled dispatch, not as "did not change"', async () => {
+    // The key raised a dialog (a confirm in a change handler): the renderer
+    // is suspended and the ack never arrives. The key WAS sent.
+    vi.useFakeTimers()
+    try {
+      installCdpMock({
+        hit: { hit: false, blocker: 'span.styled-box' },
+        value: 'false',
+        inputAckHangsFrom: 1,
+      })
+      setRefs(TAB, new Map([['e1', fpRef(77)]]), TAB_URL)
+
+      const pending = execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+      await vi.advanceTimersByTimeAsync(60_000)
+      const result = await pending
+
+      expect(String(result.error ?? '')).not.toMatch(/does not toggle from the keyboard/)
+      expect((result.data as Record<string, unknown> | undefined)?.keyboard_tried).toBeUndefined()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('says so when the act carried modifiers the Space did not', async () => {
+    installCdpMock({
+      hit: { hit: false, blocker: 'span.styled-box' },
+      value: 'false',
+      valueAfterKey: 'true',
+    })
+    setRefs(TAB, new Map([['e1', fpRef(77)]]), TAB_URL)
+
+    const result = await execAct({ tab_id: TAB, action: 'check', ref: '@e1', modifiers: ['Shift'] })
+
+    expect(result.ok).toBe(true)
+    expect((result.data as Record<string, unknown>).modifiers_ignored).toBe(true)
+
+    installCdpMock({
+      hit: { hit: false, blocker: 'span.styled-box' },
+      value: 'false',
+      valueAfterKey: 'true',
+    })
+    const plain = await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+    expect((plain.data as Record<string, unknown>).modifiers_ignored).toBeUndefined()
+  })
+
+  it('names only exits that still exist when a covered check has no coordinate to teach (#621)', () => {
+    // Inside a frame a coordinate cannot be taught, a static covering div
+    // mints no ref, and check takes no coordinate: the old copy named all
+    // three. What is left depends on how the keyboard attempt ended, and the
+    // copy must never recommend the gesture that was just tried and failed.
+    const copy = (outcome: Parameters<typeof __test.coveredPointError>[4]) =>
+      __test.coveredPointError('check', '@e9', 'div.labelCss-170', null, outcome)
+
+    for (const outcome of ['unchanged', 'unfocusable', 'strayed', 'unknown', 'budget'] as const) {
+      const error = copy(outcome)
+      expect(error, outcome).not.toMatch(/by its own @ref \(coordinate/)
+      expect(error, outcome).not.toMatch(/coordinate=\[/)
+      // The keyboard was the attempt: it is not offered again as the exit.
+      expect(error, outcome).not.toMatch(/action="key"/)
+    }
+    expect(copy('unfocusable')).toMatch(/dismiss the dialog or overlay/)
+    expect(copy('unchanged')).toMatch(/no route left/)
+    // Never attempted (not a native input), so the keyboard IS a real exit.
+    const untried = copy('not_native')
+    expect(untried).toMatch(/action="key"/)
+    expect(untried).toMatch(/Tab/)
+    expect(untried).toMatch(/Space/)
+    expect(untried).not.toMatch(/Keyboard activation was/)
   })
 
   it('teaches check/uncheck an exit they can actually take: a coordinate CLICK, not a coordinate check', async () => {

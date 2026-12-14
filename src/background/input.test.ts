@@ -4,11 +4,13 @@ import {
   dispatchKey,
   FOCUS_LANDED_FN,
   HIT_TEST_FN,
+  HOLDS_FOCUS_FN,
   InputBudgetExhausted,
   InputDispatchStalled,
   insertText,
   clearWheelAckLatchForTab,
   modifierMask,
+  NATIVE_CHECKABLE_FN,
   resetWheelAckLatchForTests,
   SELECTOR_FACTS_FN,
   TEXT_ENTRY_FN,
@@ -751,6 +753,70 @@ describe('text-entry classification (executed in-page fn)', () => {
     expect(isTextEntry.call(el('<input type="file">'))).toBe(false)
     expect(isTextEntry.call(el('<div></div>'))).toBe(false)
     expect(isTextEntry.call(el('<a href="#"></a>'))).toBe(false)
+  })
+})
+
+describe('holds focus (executed in-page fn, #621)', () => {
+  // A key is sent on the strength of this answer, and a key activates
+  // whatever holds focus: "near enough" (the looser FOCUS_LANDED rule) would
+  // send a Space to a wrapper or to a control inside the target.
+  const holds = pageFn<boolean>(HOLDS_FOCUS_FN)
+
+  it('is true only when the element itself is the active element', () => {
+    document.body.innerHTML =
+      '<div id="wrap" tabindex="0"><input type="checkbox" id="box"><button id="inner">x</button></div>'
+    const wrap = document.getElementById('wrap') as HTMLElement
+    const box = document.getElementById('box') as HTMLElement
+
+    box.focus()
+    expect(holds.call(box)).toBe(true)
+    expect(holds.call(wrap), 'focus INSIDE the element is not the element').toBe(false)
+
+    wrap.focus()
+    expect(holds.call(box), 'focus on a WRAPPER is not the element').toBe(false)
+    expect(holds.call(wrap)).toBe(true)
+  })
+
+  it('is false when nothing is focused, and when another control is', () => {
+    document.body.innerHTML = '<input type="checkbox" id="box"><button id="submit">Send</button>'
+    const box = document.getElementById('box') as HTMLElement
+
+    ;(document.activeElement as HTMLElement | null)?.blur()
+    expect(holds.call(box)).toBe(false)
+
+    ;(document.getElementById('submit') as HTMLElement).focus()
+    expect(holds.call(box)).toBe(false)
+  })
+
+  it('reads the element\'s own shadow root, where document.activeElement stops at the host', () => {
+    document.body.innerHTML = '<div id="host"></div>'
+    const host = document.getElementById('host') as HTMLElement
+    const root = host.attachShadow({ mode: 'open' })
+    root.innerHTML = '<input type="checkbox" id="box"><input type="checkbox" id="other">'
+    const box = root.getElementById('box') as HTMLElement
+
+    box.focus()
+    expect(holds.call(box)).toBe(true)
+    expect(holds.call(root.getElementById('other') as HTMLElement)).toBe(false)
+  })
+})
+
+describe('native checkable (executed in-page fn, #621)', () => {
+  const checkable = pageFn<boolean>(NATIVE_CHECKABLE_FN)
+
+  it('is true for a checkbox or radio input and nothing else', () => {
+    document.body.innerHTML =
+      '<input type="checkbox" id="c"><input type="radio" id="r"><input type="text" id="t">' +
+      '<div role="checkbox" id="aria" tabindex="0"></div><button role="switch" id="sw"></button>'
+    const el = (id: string) => document.getElementById(id) as Element
+
+    expect(checkable.call(el('c'))).toBe(true)
+    expect(checkable.call(el('r'))).toBe(true)
+    expect(checkable.call(el('t'))).toBe(false)
+    // These toggle on Space but keep their state in aria-checked, which the
+    // read-back does not read: they must not get the keyboard attempt.
+    expect(checkable.call(el('aria'))).toBe(false)
+    expect(checkable.call(el('sw'))).toBe(false)
   })
 })
 

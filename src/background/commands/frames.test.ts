@@ -39,10 +39,15 @@ interface MockOpts {
    * leave the probe unarmable (delivery has its own executed-for-real
    * tests), but the tally tests need a live probe in the FRAME's world. */
   deliveryArmed?: boolean
+  /** The element is a native checkbox whose click point is covered by this
+   *  blocker (#621), reading `before` until a key goes in and `after` then. */
+  coveredCheckbox?: { blocker: string; before: string; after: string }
 }
 
 function installCdpMock(opts: MockOpts = {}) {
   const local = opts.frameLocalRect ?? { x: 30, y: 40, w: 100, h: 20 }
+  const box = opts.coveredCheckbox
+  let keySent = false
 
   const sendCommandMock = vi.fn(
     async (target: unknown, method: string, params: Record<string, unknown> = {}) => {
@@ -78,10 +83,18 @@ function installCdpMock(opts: MockOpts = {}) {
         if (fn.includes('getBoundingClientRect')) {
           return { result: { value: local } }
         }
-        if (fn.includes('elementFromPoint')) return { result: { value: { hit: true } } }
+        if (fn.includes('elementFromPoint')) {
+          return { result: { value: box ? { hit: false, blocker: box.blocker } : { hit: true } } }
+        }
+        if (box && fn.includes("t === 'checkbox'")) return { result: { value: true } }
+        if (box && fn.includes('activeElement')) return { result: { value: true } }
+        if (box && fn.includes('this.checked')) {
+          return { result: { value: keySent ? box.after : box.before } }
+        }
         if (fn.includes('isConnected')) return { result: { value: true } }
         return { result: { value: undefined } }
       }
+      if (method === 'Input.dispatchKeyEvent') keySent = true
       if (method === 'Runtime.evaluate') {
         const expression = String(params.expression ?? '')
         if (expression.includes('readyState')) return { result: { value: 'quiet' } }
@@ -219,6 +232,61 @@ describe('frame input dispatch', () => {
     expect(pressed?.[0]).toEqual({ tabId: TAB, sessionId: FRAME_SESSION })
     // No offset is measured at all: the owner lookup was the old shape.
     expect(cdp.mock.calls.some((c) => c[1] === 'DOM.getFrameOwner')).toBe(false)
+  })
+
+  it("a covered in-frame checkbox is focused and keyed on the FRAME's own session (#621)", async () => {
+    // The case the keyboard route was filed for (Entra's "Account enabled",
+    // a styled checkbox inside a cross-origin frame). Keys sent on the root
+    // session go to whatever the TOP document has focused, never into the
+    // frame, so the focus, the Space and the read-back all ride the frame's.
+    const cdp = installCdpMock({
+      coveredCheckbox: { blocker: 'div.labelCss-170', before: 'false', after: 'true' },
+    })
+    await attachFrame()
+    setRefs(
+      TAB,
+      new Map([['e1', { backendNodeId: 7, frameTargetId: FRAME_TARGET, role: 'checkbox', name: 'Account enabled' }]]),
+      TAB_URL,
+    )
+
+    const result = await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+
+    expect(result.ok).toBe(true)
+    const data = result.data as Record<string, unknown>
+    expect(data.keyboard_fallback).toBe(true)
+    expect(data.intercepted_by).toBe('div.labelCss-170')
+    const frame = { tabId: TAB, sessionId: FRAME_SESSION }
+    const focus = cdp.mock.calls.filter((c) => c[1] === 'DOM.focus')
+    const keys = cdp.mock.calls.filter((c) => c[1] === 'Input.dispatchKeyEvent')
+    expect(focus).toHaveLength(1)
+    expect(focus[0][0]).toEqual(frame)
+    expect(keys).toHaveLength(2)
+    for (const key of keys) expect(key[0]).toEqual(frame)
+    expect(cdp.mock.calls.some((c) => c[1] === 'Input.dispatchMouseEvent')).toBe(false)
+  })
+
+  it('a covered in-frame checkbox the keyboard cannot change teaches no coordinate (#621)', async () => {
+    const cdp = installCdpMock({
+      coveredCheckbox: { blocker: 'div.labelCss-170', before: 'false', after: 'false' },
+    })
+    await attachFrame()
+    setRefs(
+      TAB,
+      new Map([['e1', { backendNodeId: 7, frameTargetId: FRAME_TARGET, role: 'checkbox', name: 'Account enabled' }]]),
+      TAB_URL,
+    )
+
+    const result = await execAct({ tab_id: TAB, action: 'check', ref: '@e1' })
+
+    expect(result.ok).toBe(false)
+    const data = result.data as Record<string, unknown>
+    expect(data.keyboard_tried).toBe('unchanged')
+    expect(data.input).toBe('trusted')
+    // The copy must not send the agent back to the keyboard it just used, nor
+    // to a ref a static covering div never has without saying "if".
+    expect(result.error).not.toMatch(/action="key"/)
+    expect(result.error).not.toMatch(/by its own @ref \(coordinate/)
+    expect(cdp.mock.calls.some((c) => c[1] === 'Input.dispatchMouseEvent')).toBe(false)
   })
 
   it("a frame ref's scroll wheels the FRAME's own session at frame-local coordinates (#203)", async () => {
