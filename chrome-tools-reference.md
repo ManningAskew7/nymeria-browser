@@ -238,6 +238,23 @@ Args schema:
     "default": 20000,
     "title": "Max Chars",
     "type": "integer"
+  },
+  "grep": {
+    "anyOf": [
+      {
+        "type": "string"
+      },
+      {
+        "type": "null"
+      }
+    ],
+    "default": null,
+    "title": "Grep"
+  },
+  "context": {
+    "default": 0,
+    "title": "Context",
+    "type": "integer"
   }
 }
 ```
@@ -305,6 +322,32 @@ Read a Chrome tab's accessibility tree: the map you act on.
         renders both).
     max_chars: model-facing cap. Oversized trees are truncated with a pointer
         to the full copy on disk.
+    grep: show only the lines containing this text, instead of the whole
+        tree. Plain text, any case, not a pattern; separate alternatives with
+        "|" ("Save|Cancel", at most 20 of them, 400 characters in all). It
+        matches the whole line, so a role ("button"), a state marker
+        ("[checked]") or a ref ("@e41]", with the bracket, or @e410 matches
+        too) works as well as a name. Displayed text is searched too: the
+        default detail already carries headings, paragraphs and text beside
+        the controls. Each match keeps the lines ABOVE it in the tree (its
+        list, its form, the "- iframe" header and root of the frame it lives
+        in), so you still know where it is, and every stretch left out
+        becomes one "... (N lines not shown)" line. This is the way to look
+        something up on a big page: the answer is a few lines instead of
+        tens of thousands of characters, and nothing has to be saved to a
+        file and searched in a second call. One line is one element, so a
+        phrase the page splits across elements does not match as a whole:
+        search for one distinctive word. Containers such as a table, its
+        rows and cells, or a dialog are only in the tree at detail="full",
+        so pass that with grep when you need to know WHICH row or dialog a
+        match sits in: the filter is what makes that detail level
+        affordable. A filtered read mints and keeps refs exactly like an
+        unfiltered one. Scope (ref, selector) is applied first, then the
+        filter.
+    context: with grep, also keep this many lines before and after each
+        match (0 to 10, default 0; ignored without grep). An element's own
+        text and the controls beside it FOLLOW it in the tree, so a small
+        context is how a match on one cell brings the rest of its row along.
 
     Iframes are included, not blind spots: cross-origin and same-origin
     frames alike each render as their own ``- iframe "<url>"`` section with
@@ -312,7 +355,13 @@ Read a Chrome tab's accessibility tree: the map you act on.
     [Frames: ...] note counts what was covered and how much of it was nested
     (a frame-farm page reads the first 8 per document and says how many were
     skipped). A scoped read stays in its scope, so an iframe element's own
-    subtree is empty there; read the full page for the frame's section.
+    subtree is empty there; read the full page for the frame's section. To
+    read ONE frame, scope by the ref on that frame's own RootWebArea line
+    (the first line under its "- iframe" header), not by the iframe element:
+    that reads the frame's whole document, a cross-origin one included
+    (frames nested inside it are left out: each has a root ref of its own),
+    and the ref lasts as long as any other, until the frame or the page
+    around it navigates.
 
     Two honesty notes can follow the tree, both read through the browser's
     isolated inspection context, so a page cannot suppress them or write
@@ -492,8 +541,13 @@ Find elements on a Chrome tab by describing them in plain language.
     whole large page when you already know what you want to interact with.
 
     The matching is done by the user's background model. When the user has not
-    set one, this returns an [Error] before touching the tab: use
-    chrome_read_page and pick the ``[ref=@eN]`` yourself.
+    set one, or its call fails, the search still runs, by WORDS instead of
+    meaning: the answer is labelled "[Lexical match: ...]" and lists the
+    controls whose role, name or state carries the words of your query, the
+    ones carrying most of them first (at most 20, and it says when more
+    qualified). So phrase the query with words you expect ON the control
+    ("save button", not "the way to keep my changes"), and on a miss look
+    with chrome_read_page(grep=...) or read the page.
 ````
 
 ---
@@ -1073,10 +1127,28 @@ Do one thing to a Chrome page: click, type, choose, scroll, drag, wait.
     click anyway, because editors route a click on their visible surface to
     their real input themselves; the result then carries `clicked_through`
     naming the surface, verified by focus having landed in the target, or an
-    honest failure if it did not. Any other target is refused with the
-    blocker named and the exact coordinate included: dismiss a real overlay
-    and retry, or, when the blocker is the target's own widget (a styled
-    control), click that coordinate deliberately.
+    honest failure if it did not. A check or uncheck on a real checkbox or
+    radio input is toggled by KEYBOARD instead (the control is focused and
+    sent a real Space key press), because the usual cover there is the
+    checkbox's own styling drawn over it: the result then carries
+    "keyboard_fallback": true beside "intercepted_by", and it succeeded only
+    if the control's state really changed. "intercepted_by" names what was
+    in the way, and that may be a REAL overlay (a banner, a sticky header):
+    the box was then toggled behind it and the overlay is still up for
+    whatever you do next. When the attempt does not work the call fails with
+    "keyboard_tried" saying how it ended, and nothing is forced. Read
+    "input" on that failure before retrying: "trusted" means a Space key DID
+    reach the page ("unchanged": the control ignored it; "strayed": focus had
+    moved, so it may have hit something else; "unknown": the state could not
+    be read back), so re-read the page first, while "none" means nothing was
+    sent ("unfocusable": something in front holds focus; "budget": the call
+    ran out of time first, safe to retry). Any other target,
+    a custom checkbox that is not a real input included, is refused with the
+    blocker named and, where one can be worked out, the exact coordinate:
+    dismiss a real overlay and retry, or, when the blocker is the target's
+    own widget (a styled control), click that coordinate deliberately. (The
+    keyboard route needs extension 0.36 or later; an older one refuses a
+    covered check the same way it refuses a click.)
 
     Three more refusals come BEFORE anything is dispatched, each naming the
     state it found rather than letting it surface as a mystery. A target the
