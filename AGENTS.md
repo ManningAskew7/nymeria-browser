@@ -562,6 +562,61 @@ rosters and refusals can tell the two kinds apart. Consequences:
   clickable" note. Keep that count structured; the backend must never
   derive it from tree text, which is page content and could forge a
   ref-shaped line into the region outside the fence.
+- A FRAME can be named by its URL (#623, v0.39.0; `frameScope.ts`): `frame`
+  on `snapshot` reads the one frame whose URL contains the text, and on
+  `act` it moves every `css=`/`xpath=` target of the call (`ref`, `to_ref`,
+  `wait_for.ref`) into that frame. Before it the only handle on a frame was
+  a ref, so each route change on a hash-routed app cost a whole-page read to
+  mint one, and a selector could not reach a frame at all. Traps:
+  - `resolveFrameScope` returns the SAME addressee `locateFrame` gives a
+    frame ref (a session for a cross-origin frame, the shared session plus
+    `frameId` for a same-process one), and a selector resolution carries
+    `frameTargetId` and `liveFrameUrl` exactly as a ref's does. Everything
+    downstream (probe world, dispatch, delivery probe, `resolved_frame`, the
+    cross-frame drag check) keys off those, so do not special-case selectors
+    there.
+  - A SAME-PROCESS frame target needs `backendNodeId` for its dispatch point
+    (`dispatchPointFor` returns null without it and the click degrades to a
+    synthetic one), so the selector branch asks `DOM.describeNode` for it,
+    and only there: a cross-origin frame dispatches frame-locally.
+  - Matching is against the URL a read PRINTS on the `- iframe "<url>"` line
+    (`FrameSession.url` for a cross-origin frame, `Page.Frame.url`, no
+    fragment, for a same-process one), case-sensitive, and it must pick ONE
+    frame: an exact URL wins, otherwise zero or several matches refuse with
+    the URLs listed (8 at most, 160 characters each; they are page-chosen).
+    First-match-wins was ruled out: a selector has no fingerprint to catch a
+    wrong-frame click afterwards. Frames sharing one URL are ref-only.
+  - A miss waits out the cold-attach announce race (1.5 s, like
+    `frameSessionByTargetId`) before it is believed; the wait loop passes
+    `frameWaitMs: 0` because it is its own retry, and re-resolves the frame
+    on EVERY poll (a frame the action opens is the common thing to wait on).
+  - `frame_scope` (the matched URL, or null) is on EVERY result of a call
+    that carried `frame`, in two layers. A wrapper around each executor
+    (`execSnapshot`/`execAct`) owns the VALUE, not each exit. `runSingle`
+    guarantees the KEY for the exits that never reach the executor's
+    return: a THROW (a removed iframe's session answers "Session with given
+    id not found", which `isContextGone` does not match, and `CdpCallTimeout`
+    is rethrown on purpose all through the pre-dispatch code) and its own
+    standing-dialog and unresponsive-page refusals. The backend reads the
+    key's PRESENCE as proof this build understood the argument: neither side
+    validates argument names, so an older build silently reads the whole
+    page or acts on a top-document match. A missing key on a current build
+    tells the user to update an extension that is current (the
+    `check_reads_state` mistake again), so never drop it on a failure path.
+  - Frame URLs in refusals go through `frameLabel` (cut at 160, then
+    `JSON.stringify`): a `data:` frame's URL keeps raw quotes and spaces
+    (measured), so bare quotes around it let a page close ours and write the
+    rest of the sentence.
+  - `listFrames` lists again when a cross-origin frame announced during the
+    walk, so a frame missing from the list cannot make an ambiguous text
+    look unique.
+  - A frame-only read is a SCOPED read with no scope node: the frame sweep
+    and the `frames_*` counts key on `scoped`, not on `scopeNodeId`.
+  - `frame` with no selector to scope (only `@` refs, a coordinate, a text
+    wait) is refused before dispatch, and `frame` plus `scope_ref` likewise:
+    a ref names its own frame.
+  - Not covered: `extract_text`, the screenshot region selector and
+    `chrome_find` still resolve in the top document (main-repo follow-up).
 - A DOWNLOAD is reported as one (#627, v0.38.0; `downloads.ts`). Before it
   the only trace of a download in an act result was the Document request
   Chrome CANCELS to make one, a same-origin `canceled` entry at the top of
@@ -787,8 +842,9 @@ rosters and refusals can tell the two kinds apart. Consequences:
   "off": against a build without it, the backend says an unmarked
   control proves nothing.
 - Scrolling a pane that mints no ref (#208): `css=` targets already
-  worked and nothing said so; inside a frame, where selectors cannot
-  reach, the frame's own document ref is now the handle. A DOCUMENT
+  worked and nothing said so; inside a frame the frame's own document
+  ref is the handle (since #623 a `css=` target with `frame` reaches
+  there too). A DOCUMENT
   target (nodeType 9) wheels at that document's own viewport centre on
   its own session and watches the scroller under that point, so an
   in-frame pane scroll is VERIFIED, not silent. Cross-origin only: a

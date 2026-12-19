@@ -87,6 +87,7 @@ import {
   resolve as resolveRef,
   type StaleReason,
 } from '../snapshotRefs'
+import { frameArg, frameLabel, resolveFrameScope } from '../frameScope'
 import { sameDocumentUrl } from '../urlMatch'
 import { DEFAULT_MAX_MS, rendererResponsive, settle, type SettleResult } from '../settle'
 import {
@@ -147,6 +148,10 @@ interface ActArgs {
   direction?: 'up' | 'down' | 'left' | 'right'
   amount_px?: number
   to_ref?: string
+  /** Resolve every `css=` / `xpath=` target of this call (`ref`, `to_ref`,
+   *  `wait_for.ref`) inside the ONE frame whose URL contains this text
+   *  (#623). `@` refs are untouched: a ref names its own frame. */
+  frame?: string
   wait_for?: WaitFor
   timeout_ms?: number
   /** `action: "wait"` only: pause for exactly this long (#620). */
@@ -1080,7 +1085,8 @@ function crossOriginFrameCoordinateError(action: ActionName, frameUrl: string): 
     'which receives its own input separately from the page around it: a bare ' +
     'coordinate cannot reach it and the event would silently vanish. Nothing ' +
     'was dispatched. Read the page and use the element\'s @ref instead (the ' +
-    "frame's contents appear as their own labelled section with refs)."
+    "frame's contents appear as their own labelled section with refs), or " +
+    'target it as css=... with frame="<text that frame\'s URL contains>".'
   )
 }
 
@@ -2095,7 +2101,23 @@ type TargetResolution =
        *  have a mint fingerprint instead. */
       selector?: { query: string; kind: 'css' | 'xpath' }
     }
-  | { ok: false; error: string; stale?: StaleReason }
+  | {
+      ok: false
+      error: string
+      stale?: StaleReason
+      /** The selector ran and matched nothing (as opposed to being
+       *  malformed, or having nowhere to run). Lets the act say where else
+       *  the element could be. */
+      missed?: true
+      /** The frame scope did not settle on one frame, so the selector never
+       *  ran. A wait keeps polling on it: the frame may be on its way. */
+      frameMiss?: true
+    }
+
+/** True for the two selector spellings a frame scope applies to. */
+function isSelectorTarget(target: string | null | undefined): target is string {
+  return typeof target === 'string' && (target.startsWith('css=') || target.startsWith('xpath='))
+}
 
 /**
  * What to tell an agent whose `css=` selector matched nothing anywhere.
@@ -2129,6 +2151,32 @@ function selectorMissError(query: string, marker: string): string {
     return base
   }
   return base + detail + (capped ? ' The search hit its budget, so it was not exhaustive.' : '')
+}
+
+/**
+ * The tail of a selector miss on a page that has frames (#623).
+ *
+ * A selector with no frame scope searches the top document only, and the
+ * element an agent could not find there is very often one it SAW in a page
+ * read, inside a frame section. The count is what makes the hint worth its
+ * words: on a page with no frames it stays silent.
+ */
+async function framesHint(tabId: number): Promise<string> {
+  // `localFrames` soft-fails to an empty list, so this cannot throw.
+  const count = frameSessions(tabId).length + (await localFrames(tabId)).length
+  if (count < 1) return ''
+  return (
+    `This page has ${count === 1 ? 'a frame' : `${count} frames`}, and a selector with ` +
+    'no frame scope searches the top document only: if the element is inside a frame, ' +
+    'add frame="<text that frame\'s URL contains>".'
+  )
+}
+
+/** Join a miss and its hint as two sentences, whichever way the miss ends
+ *  (the bare one has no full stop, the shadow-root ones do). */
+function withFramesHint(miss: string, hint: string): string {
+  if (!hint) return miss
+  return `${miss.replace(/\.$/, '')}. ${hint}`
 }
 
 async function currentUrl(tabId: number): Promise<string | null> {
@@ -2167,7 +2215,16 @@ async function resolveTarget(
   tabId: number,
   target: string,
   url: string | null,
-  opts: { skipShadowWalk?: boolean } = {},
+  opts: {
+    skipShadowWalk?: boolean
+    /** A frame scope (#623): resolve a `css=` / `xpath=` target inside the
+     *  one frame whose URL contains this text. Ignored for an `@` ref,
+     *  which names its own frame. */
+    frame?: string
+    /** How long a frame-scope miss may wait for a frame still announcing
+     *  itself. A poll loop passes 0: it is its own retry. */
+    frameWaitMs?: number
+  } = {},
 ): Promise<TargetResolution> {
   if (target.startsWith('@')) {
     const resolution = resolveRef(tabId, target, url)
@@ -2274,14 +2331,29 @@ async function resolveTarget(
         ? `document.querySelector(${JSON.stringify(query)})`
         : cssResolveExpression(query)
       : `document.evaluate(${JSON.stringify(query)}, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue`
-    const evald = await withProbeWorld(tabId, (contextId) =>
+    // A frame scope (#623) moves the whole lookup into that frame: its own
+    // session (or the shared one plus its `frameId`), and therefore its own
+    // probe world, so the handle this returns is one every later step can
+    // use exactly as it uses a frame ref's. Without a scope the lookup is
+    // the top document's, as it always was.
+    let session: Cdp = tabId
+    let framed: { token: string; url: string } | undefined
+    if (opts.frame !== undefined) {
+      const located = await resolveFrameScope(tabId, opts.frame, { waitMs: opts.frameWaitMs })
+      if (!located.ok) return { ok: false, error: located.error, frameMiss: true }
+      session = located.session
+      framed = { token: located.token, url: located.url }
+    }
+    const inFrame = framed ? ` (searched inside the frame ${frameLabel(framed.url)})` : ''
+    const evald = await withProbeWorld(session, (contextId) =>
       sendCommand<{
         result: { objectId?: string; subtype?: string; type?: string; value?: unknown }
         exceptionDetails?: unknown
-      }>(tabId, 'Runtime.evaluate', { expression, returnByValue: false, contextId }),
+      }>(session, 'Runtime.evaluate', { expression, returnByValue: false, contextId }),
     )
     if (evald === null) {
-      return { ok: false, error: probeWorldUnavailableError(`the ${isCss ? 'css' : 'xpath'} lookup`) }
+      const what = `the ${isCss ? 'css' : 'xpath'} lookup${framed ? ' inside its frame' : ''}`
+      return { ok: false, error: probeWorldUnavailableError(what) }
     }
     // A THROWN expression still returns `result`, holding the Error object
     // with a perfectly good objectId, so without this check a malformed
@@ -2305,16 +2377,48 @@ async function resolveTarget(
         return { ok: false, error: `${INVALID_SELECTOR_PREFIX}CSS selector: ${query}` }
       }
       // An unreadable marker degrades to the plain miss, never to a node.
-      return { ok: false, error: selectorMissError(query, marker) }
+      return { ok: false, error: selectorMissError(query, marker) + inFrame, missed: true }
     }
     if (!evald.result.objectId || evald.result.subtype === 'null') {
-      return { ok: false, error: `${isCss ? 'css selector' : 'xpath'} matched no element: ${query}` }
+      return {
+        ok: false,
+        error: `${isCss ? 'css selector' : 'xpath'} matched no element: ${query}${inFrame}`,
+        missed: true,
+      }
+    }
+    const selector = { query, kind: isCss ? ('css' as const) : ('xpath' as const) }
+    if (!framed) {
+      return { ok: true, objectId: evald.result.objectId, session: tabId, selector }
+    }
+    // A SAME-PROCESS frame dispatches input on the session it shares, in
+    // that session's coordinate space, and the only way to a point there is
+    // browser-side quads by backend node id (`dispatchPointFor`). A ref
+    // carries that id from its mint; a selector has to ask for it, or every
+    // click it resolves in such a frame degrades to a synthetic one. A
+    // cross-origin frame dispatches frame-locally and needs no id.
+    let backendNodeId: number | undefined
+    if (frameIdOf(session)) {
+      try {
+        const described = await sendCommand<{ node?: { backendNodeId?: number } }>(
+          session,
+          'DOM.describeNode',
+          { objectId: evald.result.objectId },
+        )
+        backendNodeId = described.node?.backendNodeId
+      } catch (e) {
+        if (e instanceof CdpCallTimeout || e instanceof TabUnusable) throw e
+      }
     }
     return {
       ok: true,
       objectId: evald.result.objectId,
-      session: tabId,
-      selector: { query, kind: isCss ? 'css' : 'xpath' },
+      session,
+      frameTargetId: framed.token,
+      // Never empty here: the frame was chosen BY its URL containing the
+      // caller's (non-blank) text.
+      liveFrameUrl: framed.url,
+      ...(backendNodeId !== undefined ? { backendNodeId } : {}),
+      selector,
     }
   }
   return {
@@ -3452,11 +3556,19 @@ async function performWait(
   waitFor: WaitFor | undefined,
   timeoutMs: number,
   budgetDeadline: number | null = null,
+  frame?: string,
 ): Promise<{
   found: boolean
   condition: string
   alreadyTrue?: boolean
   unwatchable?: string
+  /** Why the frame scope of a `ref` condition had settled on no frame at
+   *  the last poll of a wait that timed out (#623). Absent when the frame
+   *  was there and the element was not. */
+  frameMiss?: string
+  /** The frame a met `ref` condition resolved in, for the frame-scope
+   *  echo: string, or null for a located frame with no recorded URL. */
+  frameUrl?: string | null
   foundCaseInsensitive?: true
   excerpt?: string
 }> {
@@ -3466,8 +3578,16 @@ async function performWait(
   // a timeout names them all.
   const parts: string[] = []
   if (waitFor?.text) parts.push(`text:${waitFor.text}`)
-  if (waitFor?.ref) parts.push(`ref:${waitFor.ref}`)
+  // The frame is part of the condition's NAME: "css=#save" in the blade
+  // frame and in the top document are different conditions, and a timeout
+  // that named only the selector would read as the page lacking it.
+  const refFrame = frame !== undefined && isSelectorTarget(waitFor?.ref) ? frame : undefined
+  const refCondition = waitFor?.ref
+    ? `ref:${waitFor.ref}${refFrame !== undefined ? ` in frame ${JSON.stringify(refFrame)}` : ''}`
+    : ''
+  if (waitFor?.ref) parts.push(refCondition)
   if (waitFor?.url_contains) parts.push(`url_contains:${waitFor.url_contains}`)
+  let frameMiss: string | undefined
 
   if (!waitFor || parts.length === 0) {
     const result = await settle(tabId, { maxMs: timeoutMs })
@@ -3511,6 +3631,10 @@ async function performWait(
       }
     }
     if (waitFor.ref) {
+      // Cleared per poll: a poll that THROWS (world churn while a frame that
+      // just arrived is still loading) must not leave the previous poll's
+      // "no frame matched" standing as this wait's last word.
+      frameMiss = undefined
       try {
         const url = await currentUrl(tabId)
         // Cheap first (review round). A `css=` condition is absent for the
@@ -3523,18 +3647,29 @@ async function performWait(
         // root, at most half a second later than the poll that saw it.
         const target = await resolveTarget(tabId, waitFor.ref, url, {
           skipShadowWalk: polls % SHADOW_WALK_EVERY_N_POLLS !== 0,
+          // The frame is looked up afresh on every poll (a frame the action
+          // just opened is the commonest thing to wait on) and never waits
+          // on its own account: this loop is the retry.
+          frame: refFrame,
+          frameWaitMs: 0,
         })
+        frameMiss = !target.ok && target.frameMiss ? target.error : undefined
         // A MALFORMED condition can never come true, so polling it to the
         // deadline spends the whole window (up to 64s) to report "timed
         // out", which reads as the page never producing the element. Stop
         // at once and name the real problem (review round).
         if (!target.ok && target.error.startsWith(INVALID_SELECTOR_PREFIX)) {
-          return { found: false, condition: `ref:${waitFor.ref}`, unwatchable: target.error }
+          return { found: false, condition: refCondition, unwatchable: target.error }
         }
         if (target.ok) {
           const connected = await stillConnected(target.session, target.objectId)
           if (connected !== false) {
-            return { found: true, condition: `ref:${waitFor.ref}`, ...firstPass() }
+            return {
+              found: true,
+              condition: refCondition,
+              ...(refFrame !== undefined ? { frameUrl: target.liveFrameUrl ?? null } : {}),
+              ...firstPass(),
+            }
           }
         }
       } catch {
@@ -3554,20 +3689,71 @@ async function performWait(
         return {
           found: false,
           condition: allConditions,
+          ...(frameMiss ? { frameMiss } : {}),
           ...(await waitMissReport(tabId, waitFor.text, budgetDeadline)),
         }
       }
-      return { found: false, condition: allConditions }
+      return { found: false, condition: allConditions, ...(frameMiss ? { frameMiss } : {}) }
     }
     await new Promise((r) => setTimeout(r, WAIT_POLL_MS))
     polls += 1
   }
 }
 
+/**
+ * The act, plus the frame-scope echo (#623).
+ *
+ * A call that carried `frame` answers with `frame_scope`: the URL of the
+ * frame its selector resolved in, or null when no selector resolved in one
+ * (the frame never matched, or the call was refused first). The key is the
+ * backend's only proof that this build understood the argument: nothing
+ * validates argument names on either side of the wire, so a build that
+ * predates the scope ignores it and acts on a top-document match, and only
+ * the missing key says so. Stamped around the executor because the act has
+ * dozens of exits and one that forgot the key would read as that older
+ * build. This wrapper owns the VALUE; `runSingle` (commands/index.ts)
+ * guarantees the KEY when the act THROWS instead of returning (a frame
+ * removed mid-call, a hung renderer). First in the data, so a capped
+ * payload still shows it.
+ */
 export async function execAct(args: unknown, ctx?: ExecContext): Promise<CommandResult> {
+  const frame = frameArg((args as ActArgs | null)?.frame)
+  if (frame === undefined) return act(args, ctx, undefined, {})
+  const echo: { url: string | null } = { url: null }
+  const result = await act(args, ctx, frame, echo)
+  return { ...result, data: { frame_scope: echo.url, ...(result.data ?? {}) } }
+}
+
+async function act(
+  args: unknown,
+  ctx: ExecContext | undefined,
+  frame: string | undefined,
+  frameEcho: { url?: string | null },
+): Promise<CommandResult> {
   const a = args as ActArgs
   if (typeof a.tab_id !== 'number') return { ok: false, status: 'error', error: 'tab_id required' }
   if (!a.action) return { ok: false, status: 'error', error: 'action required' }
+  // Refused before anything else: a frame scope with nothing to scope is a
+  // mistake about what the argument does, and ignoring it would leave the
+  // caller believing a ref or a coordinate had been confined to that frame.
+  if (
+    frame !== undefined &&
+    !isSelectorTarget(a.ref) &&
+    // `to_ref` is a drag's destination and nothing else reads it.
+    !(a.action === 'drag' && isSelectorTarget(a.to_ref)) &&
+    !isSelectorTarget(a.wait_for?.ref)
+  ) {
+    return {
+      ok: false,
+      status: 'error',
+      error:
+        'frame scopes css= and xpath= targets, and this call has none. Nothing was ' +
+        'dispatched. An "@" ref already names the frame it was read from, so drop frame ' +
+        'to use one; to act inside the frame without a ref, pass the target as css=... ' +
+        '(a coordinate cannot be scoped to a frame).',
+      data: { action: a.action, input: 'none' },
+    }
+  }
 
   const tabId = a.tab_id
   const startedAt = Date.now()
@@ -3761,7 +3947,10 @@ export async function execAct(args: unknown, ctx?: ExecContext): Promise<Command
     // `waited_ms` a number about the whole command rather than about the
     // wait it names.
     const waitStart = Date.now()
-    const raced = await raceStandingDialog(tabId, performWait(tabId, a.wait_for, waitWindowMs, budgetDeadline))
+    const raced = await raceStandingDialog(
+      tabId,
+      performWait(tabId, a.wait_for, waitWindowMs, budgetDeadline, frame),
+    )
     if (raced.kind === 'dialog') {
       const d = raced.dialog
       return {
@@ -3777,7 +3966,9 @@ export async function execAct(args: unknown, ctx?: ExecContext): Promise<Command
         },
       }
     }
-    const { found, condition, alreadyTrue, unwatchable, foundCaseInsensitive, excerpt } = raced.value
+    const { found, condition, alreadyTrue, unwatchable, frameMiss, foundCaseInsensitive, excerpt } =
+      raced.value
+    if (raced.value.frameUrl !== undefined) frameEcho.url = raced.value.frameUrl
     // A condition that can never come true is a caller error, not a page
     // outcome, and it is reported the moment the resolver says so rather
     // than after the window it would otherwise have burned.
@@ -3811,6 +4002,9 @@ export async function execAct(args: unknown, ctx?: ExecContext): Promise<Command
         // The miss report (#196): present only on a timed-out text condition.
         ...(foundCaseInsensitive ? { found_case_insensitive: true } : {}),
         ...(excerpt ? { page_text_excerpt: excerpt } : {}),
+        // #623: the element never appeared because its FRAME never did (or
+        // was never one frame), which is a different thing to fix.
+        ...(frameMiss ? { frame_miss: frameMiss } : {}),
       },
     })
     return {
@@ -3824,7 +4018,7 @@ export async function execAct(args: unknown, ctx?: ExecContext): Promise<Command
               ? `wait timed out on ${condition} after ~${waitWindowMs}ms: the window was ` +
                 `clamped from ${askedWaitMs}ms by the command's time budget, so the ` +
                 'condition may not have been watched long enough to appear'
-              : `wait timed out on ${condition}`,
+              : `wait timed out on ${condition}${frameMiss ? `: ${frameMiss}` : ''}`,
           }),
     }
   }
@@ -3864,14 +4058,25 @@ export async function execAct(args: unknown, ctx?: ExecContext): Promise<Command
       return { ok: false, status: 'error', error: `action "${a.action}" requires ref or coordinate` }
     }
     if (target) {
-      const resolution = await resolveTarget(tabId, target, urlBefore)
+      const resolution = await resolveTarget(tabId, target, urlBefore, { frame })
       if (!resolution.ok) {
         return {
           ok: false,
           status: 'error',
-          error: resolution.error,
+          // A selector that missed the top document on a page that HAS
+          // frames is, more often than not, looking for something inside
+          // one. Said on the miss, where it is the next step, and only
+          // when no frame scope was given (a scoped miss already names the
+          // frame it searched).
+          error:
+            resolution.missed && frame === undefined
+              ? withFramesHint(resolution.error, await framesHint(tabId))
+              : resolution.error,
           data: resolution.stale ? { stale_refs: true, reason: resolution.stale } : undefined,
         }
+      }
+      if (frame !== undefined && resolution.selector) {
+        frameEcho.url = resolution.liveFrameUrl ?? null
       }
       // #201: the payload's frame ATTRIBUTION, into the facts bag that
       // rides every exit from here on, refusals included (the bag's
@@ -5158,8 +5363,11 @@ export async function execAct(args: unknown, ctx?: ExecContext): Promise<Command
         const dragFrameId = objectId ? elementFrameTargetId : undefined
         let to: Point | null = null
         if (a.to_ref) {
-          const dest = await resolveTarget(tabId, a.to_ref, urlBefore)
+          const dest = await resolveTarget(tabId, a.to_ref, urlBefore, { frame })
           if (!dest.ok) return { ok: false, status: 'error', error: `drag destination: ${dest.error}` }
+          if (frame !== undefined && dest.selector && frameEcho.url == null) {
+            frameEcho.url = dest.liveFrameUrl ?? null
+          }
           // The destination gets the same liveness gate as the source. Without
           // it a detached to_ref fell through to the generic "needs a
           // resolvable destination" below (a detached node has a zero rect, so
@@ -5493,7 +5701,10 @@ export async function execAct(args: unknown, ctx?: ExecContext): Promise<Command
     // budget cut is the wrong-claim class this whole pass removes.
     const fusedAskedMs = agentTimeoutMs ?? DEFAULT_WAIT_MS
     const fusedWindowMs = clampToBudget(fusedAskedMs)
-    const raced = await raceStandingDialog(tabId, performWait(tabId, a.wait_for, fusedWindowMs, budgetDeadline))
+    const raced = await raceStandingDialog(
+      tabId,
+      performWait(tabId, a.wait_for, fusedWindowMs, budgetDeadline, frame),
+    )
     if (raced.kind === 'dialog') {
       return pendingDialogResult(a.action, target, tabId, raced.dialog, inputMode, startedAt, urlBefore, extra)
     }
@@ -5504,6 +5715,11 @@ export async function execAct(args: unknown, ctx?: ExecContext): Promise<Command
     // the condition was never watchable instead of leaving a bare
     // `found: false` to read as the page's answer.
     if (raced.value.unwatchable) extra.condition_error = raced.value.unwatchable
+    // #623: the condition's frame never settled on one frame.
+    if (raced.value.frameMiss) extra.frame_miss = raced.value.frameMiss
+    if (raced.value.frameUrl !== undefined && frameEcho.url == null) {
+      frameEcho.url = raced.value.frameUrl
+    }
     // The miss report (#196): present only on a timed-out text condition.
     if (raced.value.foundCaseInsensitive) extra.found_case_insensitive = true
     if (raced.value.excerpt) extra.page_text_excerpt = raced.value.excerpt

@@ -1,3 +1,4 @@
+import { frameArg } from '../frameScope'
 import { backgroundLogger as logger } from '../../utils/logger'
 import { postCommandResult } from '../api'
 import { BUDGET_RESERVE_MS, type ExecContext } from '../budget'
@@ -101,7 +102,40 @@ const READS_THE_PAGE: Record<CommandType, boolean> = {
   login_session_stop: false,
 }
 
+/** The commands that understand a frame scope (#623). */
+const FRAME_SCOPED: ReadonlySet<string> = new Set(['act', 'snapshot'])
+
+/**
+ * The one entry every command and every batch sub-command flows through.
+ *
+ * It also guarantees the frame-scope echo (#623). A call that carried
+ * `frame` must answer with a `frame_scope` key, because the backend reads a
+ * MISSING key as "this build is too old to know the argument" and tells the
+ * user to update. The executors stamp the value on every result they
+ * return, but two kinds of exit never reach them: a THROW (the frame's
+ * session vanished because its iframe was removed mid-call, or its renderer
+ * hung past the call deadline) and this function's own pre-read refusals (a
+ * standing dialog, an unresponsive page). Those answer null here: the build
+ * understood, and no frame was settled on.
+ */
 async function runSingle(type: string, args: unknown, ctx?: ExecContext): Promise<CommandResult> {
+  const framed =
+    FRAME_SCOPED.has(type) && frameArg((args as { frame?: unknown } | null)?.frame) !== undefined
+  if (!framed) return runCommand(type, args, ctx)
+  let result: CommandResult
+  try {
+    result = await runCommand(type, args, ctx)
+  } catch (e) {
+    result = { ok: false, status: 'error', error: errorToString(e) }
+  }
+  const data =
+    result.data && typeof result.data === 'object' && !Array.isArray(result.data)
+      ? (result.data as Record<string, unknown>)
+      : {}
+  return 'frame_scope' in data ? result : { ...result, data: { frame_scope: null, ...data } }
+}
+
+async function runCommand(type: string, args: unknown, ctx?: ExecContext): Promise<CommandResult> {
   // Refs hydrate from storage.session once per worker life (#179). Gated
   // HERE, the one entry every command and every batch sub-command flows
   // through: a command arriving on a freshly recycled worker must not

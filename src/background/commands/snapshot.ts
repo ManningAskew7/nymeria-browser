@@ -13,6 +13,7 @@ import { propTristate, propValue, type AXProperty, type AXValue } from '../axPro
 import { DOC_STATUS_EXPRESSION, httpStatusField } from '../docStatus'
 import { commitSeq } from '../navWatch'
 import { SELECTOR_IDENTITY_SNIPPET } from '../selectorIdentity'
+import { frameArg, frameLabel, resolveFrameScope } from '../frameScope'
 import { sameDocumentUrl } from '../urlMatch'
 import { evaluateInProbeWorld, withProbeWorld } from '../worlds'
 import {
@@ -38,6 +39,10 @@ interface SnapshotArgs {
   /** Re-root the tree at a previously minted ref, e.g. "@e12". */
   scope_ref?: string
   scope_selector?: string
+  /** Scope the read to the ONE frame whose URL contains this text (#623):
+   *  the frame's own document, with no prior ref needed. Combines with
+   *  `scope_selector`, which then resolves inside that frame. */
+  frame?: string
 }
 
 interface AXNode {
@@ -491,11 +496,20 @@ function planFrameSections<T extends DiscoveredOopif>(
   return { depth, childrenOf, unanchored }
 }
 
-/** Resolve a scope ref or selector to a backendNodeId to re-root the tree at. */
+/**
+ * Resolve a scope ref or selector to a backendNodeId to re-root the tree at.
+ *
+ * `frame` (a resolved frame scope, #623) moves the SELECTOR into that
+ * frame: it is counted and resolved in the frame's own probe world, on the
+ * frame's own session, so the node id it returns belongs to the tree the
+ * caller is about to read (backend node ids are per-process, and the root
+ * document's `querySelector` cannot see into a frame at all).
+ */
 async function resolveScopeNode(
   tabId: number,
   scopeRef?: string,
   scopeSelector?: string,
+  frame?: { session: Cdp; url: string },
 ): Promise<{
   backendNodeId: number | null
   frameTargetId?: string
@@ -529,12 +543,13 @@ async function resolveScopeNode(
   // count for exactly this reason, and a read is worse, because its answer
   // looks like the whole of what was asked for. The count also validates the
   // selector, so a miss costs one round trip instead of two (review round).
-  const counted = await withProbeWorld(tabId, (contextId) =>
+  const where: Cdp = frame?.session ?? tabId
+  const counted = await withProbeWorld(where, (contextId) =>
     sendCommand<{
       result?: { value?: { count?: unknown; matched?: unknown } }
       exceptionDetails?: unknown
     }>(
-      tabId,
+      where,
       'Runtime.evaluate',
       {
         // Count AND identity in one evaluation, so both describe the same
@@ -553,14 +568,12 @@ async function resolveScopeNode(
       },
     ),
   )
-  if (counted === null) {
-    return {
-      backendNodeId: null,
-      error:
-        'the scope selector could not run in this tab\'s isolated inspection context ' +
-        '(the tab is likely mid-navigation); retry, or read without a scope',
-    }
-  }
+  const noWorld = frame
+    ? "the scope selector could not run in that frame's isolated inspection context " +
+      '(the frame is likely mid-navigation); retry, or read the frame without a selector'
+    : 'the scope selector could not run in this tab\'s isolated inspection context ' +
+      '(the tab is likely mid-navigation); retry, or read without a scope'
+  if (counted === null) return { backendNodeId: null, error: noWorld }
   // A malformed selector THROWS, and a thrown expression still returns a
   // `result`: the Error object, whose objectId passed every check the old
   // node-first version made. Named as the syntax error it is rather than
@@ -579,19 +592,33 @@ async function resolveScopeNode(
     // appended by the backend, which cannot tell this miss from a typo or a
     // mid-navigation failure and so lectured about shadow roots on all three
     // (review round).
+    if (frame) {
+      // The frame matched and the selector did not: said in those words, so
+      // the miss is not read as "the frame scope did not work".
+      return {
+        backendNodeId: null,
+        matchCount: 0,
+        error:
+          `scope selector matched no element in the frame ${frameLabel(frame.url)}: ` +
+          `${scopeSelector} (the selector ran in that frame's own document, and does not ` +
+          'walk shadow roots or descend into frames nested inside it; read the frame ' +
+          'without a selector to see what it holds)',
+      }
+    }
     return {
       backendNodeId: null,
       matchCount: 0,
       error:
-        `scope selector matched no element: ${scopeSelector} (a scope resolves in ` +
-        'the TOP document and does not walk shadow roots, so an element inside an ' +
-        'iframe or a web component is not reachable here, though the unscoped tree ' +
-        'renders both; scope to the frame with its @e ref, or read unscoped)',
+        `scope selector matched no element: ${scopeSelector} (without a frame scope ` +
+        'a selector resolves in the TOP document and does not walk shadow roots, so ' +
+        'an element inside an iframe or a web component is not reachable here, though ' +
+        'the unscoped tree renders both; add frame="<text that frame\'s URL contains>" ' +
+        'to resolve it inside a frame, or read unscoped)',
     }
   }
-  const evald = await withProbeWorld(tabId, (contextId) =>
+  const evald = await withProbeWorld(where, (contextId) =>
     sendCommand<{ result?: { objectId?: string; subtype?: string }; exceptionDetails?: unknown }>(
-      tabId,
+      where,
       'Runtime.evaluate',
       {
         expression: `document.querySelector(${JSON.stringify(scopeSelector)})`,
@@ -600,14 +627,7 @@ async function resolveScopeNode(
       },
     ),
   )
-  if (evald === null || evald.exceptionDetails) {
-    return {
-      backendNodeId: null,
-      error:
-        'the scope selector could not run in this tab\'s isolated inspection context ' +
-        '(the tab is likely mid-navigation); retry, or read without a scope',
-    }
-  }
+  if (evald === null || evald.exceptionDetails) return { backendNodeId: null, error: noWorld }
   if (!evald.result?.objectId || evald.result.subtype === 'null') {
     // Counted at least one and then resolved none: the page changed under the
     // read. Says that rather than repeating the no-match copy.
@@ -617,7 +637,7 @@ async function resolveScopeNode(
     }
   }
   const described = await sendCommand<{ node?: { backendNodeId?: number } }>(
-    tabId,
+    where,
     'DOM.describeNode',
     { objectId: evald.result.objectId },
   )
@@ -628,7 +648,32 @@ async function resolveScopeNode(
   return { backendNodeId, matchCount, matched }
 }
 
+/**
+ * The read, plus the frame-scope echo (#623).
+ *
+ * A call that carried `frame` answers with `frame_scope`: the URL of the
+ * frame it read, or null when it could not settle on one. The key is the
+ * backend's only proof that this build understood the argument. Nothing
+ * validates argument names on either side of the wire, so a build that
+ * predates the scope ignores it and returns the whole page as if that were
+ * the frame, and only the missing key says so. This wrapper owns the VALUE;
+ * `runSingle` (commands/index.ts) guarantees the KEY on the exits that never
+ * reach here, a throw and the pre-read refusals. First in the data, so a
+ * capped payload still shows it.
+ */
 export async function execSnapshot(args: unknown): Promise<CommandResult> {
+  const frame = frameArg((args as SnapshotArgs | null)?.frame)
+  if (frame === undefined) return readTree(args, undefined, {})
+  const echo: { url: string | null } = { url: null }
+  const result = await readTree(args, frame, echo)
+  return { ...result, data: { frame_scope: echo.url, ...(result.data ?? {}) } }
+}
+
+async function readTree(
+  args: unknown,
+  frame: string | undefined,
+  echo: { url?: string | null },
+): Promise<CommandResult> {
   const a = args as SnapshotArgs
   if (typeof a.tab_id !== 'number') {
     return { ok: false, status: 'error', error: 'tab_id required' }
@@ -649,12 +694,36 @@ export async function execSnapshot(args: unknown): Promise<CommandResult> {
   let scopeFrameUrl: string | undefined
   let scopeMatchCount: number | undefined
   let scopeMatched: string | undefined
+  // A frame scope (#623): the frame is named by its URL and resolved to the
+  // same token and addressee a frame ref carries, so the rest of this read
+  // is the frame-ref path with the frame's whole document as the root.
+  let framed: { session: Cdp; url: string } | undefined
+  if (frame !== undefined) {
+    if (a.scope_ref) {
+      return {
+        ok: false,
+        status: 'error',
+        error:
+          `a ref already names the frame it lives in, so frame and ref cannot be combined ` +
+          `(got frame and ${a.scope_ref}). Drop frame to scope by the ref, or drop the ref ` +
+          "to read the frame's whole document (add a selector to narrow it).",
+      }
+    }
+    const located = await resolveFrameScope(a.tab_id, frame)
+    if (!located.ok) return { ok: false, status: 'error', error: located.error }
+    framed = { session: located.session, url: located.url }
+    scopeFrameTargetId = located.token
+    scopeFrameUrl = located.url
+    echo.url = located.url
+  }
   if (a.scope_ref || a.scope_selector) {
-    const scoped = await resolveScopeNode(a.tab_id, a.scope_ref, a.scope_selector)
+    const scoped = await resolveScopeNode(a.tab_id, a.scope_ref, a.scope_selector, framed)
     if (scoped.error) return { ok: false, status: 'error', error: scoped.error }
     scopeNodeId = scoped.backendNodeId
-    scopeFrameTargetId = scoped.frameTargetId
-    scopeFrameUrl = scoped.frameUrl
+    if (!framed) {
+      scopeFrameTargetId = scoped.frameTargetId
+      scopeFrameUrl = scoped.frameUrl
+    }
     scopeMatchCount = scoped.matchCount
     scopeMatched = scoped.matched
   }
@@ -666,7 +735,10 @@ export async function execSnapshot(args: unknown): Promise<CommandResult> {
   // attached to the tab before any exec ran; `locateFrame`'s bounded wait
   // only covers the OOPIF re-announce race after that attach.
   let treeTarget: Cdp = a.tab_id
-  if (scopeFrameTargetId) {
+  if (framed) {
+    // Resolved a moment ago, by URL: there is no mint to have gone stale.
+    treeTarget = framed.session
+  } else if (scopeFrameTargetId) {
     const located = await locateFrame(a.tab_id, scopeFrameTargetId)
     if (!located) {
       return {
@@ -693,6 +765,10 @@ export async function execSnapshot(args: unknown): Promise<CommandResult> {
     treeTarget = located.session
   }
 
+  // A frame scope with no node inside it is still a SCOPED read: its root is
+  // the frame's whole document, and it must neither sweep the page's other
+  // frames nor make claims about them.
+  const scoped = scopeNodeId != null || framed !== undefined
   const nodes = await treeFor(treeTarget)
   let rootIds = rootsOf(nodes)
 
@@ -759,7 +835,8 @@ export async function execSnapshot(args: unknown): Promise<CommandResult> {
       sections[0] +=
         `${sections[0] ? '\n' : ''}` +
         '  - [frame content not included: this element is a frame owner, and a scoped ' +
-        "read stays in its scope. Read the full page to see the frame's own labelled section]"
+        "read stays in its scope. Read the full page to see the frame's own labelled " +
+        'section, or read the frame itself with frame="<text its URL contains>"]'
     }
     let counter = main.nextCounter
     const hidden: Record<string, number> = { ...main.hiddenDropped }
@@ -870,7 +947,7 @@ export async function execSnapshot(args: unknown): Promise<CommandResult> {
     // another OOPIF, and a section cannot indent under one that has not
     // rendered yet. No extra CDP calls: these are the same `getFrameTree`
     // reads the local sweep always made.
-    if (scopeNodeId == null) {
+    if (!scoped) {
       const rootTree = await localFrameTree(a.tab_id)
       const sessions = frameSessions(a.tab_id)
       const discovered: (DiscoveredOopif & { sessionId: string; url: string })[] = []
@@ -973,7 +1050,7 @@ export async function execSnapshot(args: unknown): Promise<CommandResult> {
         // tree's sections, and a scoped read deliberately renders none, so
         // emitting the page's frame inventory there put a false "included"
         // note outside the fence (review round).
-        ...(scopeNodeId == null
+        ...(!scoped
           ? {
               frames_oopif: framesOopifRendered,
               frames_same_process: framesLocalRendered,
