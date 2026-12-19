@@ -270,6 +270,18 @@ Args schema:
     "default": 0,
     "title": "Context",
     "type": "integer"
+  },
+  "frame": {
+    "anyOf": [
+      {
+        "type": "string"
+      },
+      {
+        "type": "null"
+      }
+    ],
+    "default": null,
+    "title": "Frame"
   }
 }
 ```
@@ -330,11 +342,24 @@ Read a Chrome tab's accessibility tree: the map you act on.
         means the same thing and works too; pass one or the other, not both.
         A selector is a RULE, not an element: when it matches several, the read
         is rooted at the FIRST and a note says how many matched, so a sparse
-        answer is a narrowing problem rather than an empty page. The scope
-        resolves in the TOP document and does not walk shadow roots, so an
-        element inside an iframe or a web component is not reachable this way
-        (scope to the frame with its "@e" ref, or read unscoped: the full tree
-        renders both).
+        answer is a narrowing problem rather than an empty page. Without
+        frame the scope resolves in the TOP document, and it never walks
+        shadow roots, so an element inside an iframe needs frame as well and
+        one inside a web component is not reachable this way (read unscoped:
+        the full tree renders both).
+    frame: read ONE frame's own document, named by text its URL contains:
+        any distinctive piece of the URL on that frame's ``- iframe "<url>"``
+        line, case-sensitive. It needs no earlier read and no ref, so it
+        keeps working across the route changes that invalidate refs, and it
+        reaches a cross-origin frame as readily as a same-origin one. The
+        text must pick out exactly one frame: none, or several, is refused
+        with the frame URLs listed so you can choose a longer piece (a whole
+        URL always beats a partial match). Add selector to root the read at
+        an element INSIDE that frame; do not combine it with an "@" ref,
+        which already names its own frame. Frames nested inside the one you
+        named are left out: name one by its own URL. Needs extension 0.39 or
+        later (an older build ignores it, and the read is then refused
+        rather than returned unscoped).
     max_chars: model-facing cap. Oversized trees are truncated with a pointer
         to the full copy on disk.
     grep: show only the lines containing this text, instead of the whole
@@ -357,8 +382,8 @@ Read a Chrome tab's accessibility tree: the map you act on.
         so pass that with grep when you need to know WHICH row or dialog a
         match sits in: the filter is what makes that detail level
         affordable. A filtered read mints and keeps refs exactly like an
-        unfiltered one. Scope (ref, selector) is applied first, then the
-        filter.
+        unfiltered one. Scope (ref, selector, frame) is applied first, then
+        the filter.
     context: with grep, also keep this many lines before and after each
         match (0 to 10, default 0; ignored without grep). An element's own
         text and the controls beside it FOLLOW it in the tree, so a small
@@ -371,12 +396,14 @@ Read a Chrome tab's accessibility tree: the map you act on.
     (a frame-farm page reads the first 8 per document and says how many were
     skipped). A scoped read stays in its scope, so an iframe element's own
     subtree is empty there; read the full page for the frame's section. To
-    read ONE frame, scope by the ref on that frame's own RootWebArea line
-    (the first line under its "- iframe" header), not by the iframe element:
-    that reads the frame's whole document, a cross-origin one included
-    (frames nested inside it are left out: each has a root ref of its own),
-    and the ref lasts as long as any other, until the frame or the page
-    around it navigates.
+    read ONE frame, pass frame with a piece of its URL, or scope by the ref
+    on that frame's own RootWebArea line (the first line under its
+    "- iframe" header), not by the iframe element: either reads the frame's
+    whole document, a cross-origin one included (frames nested inside it are
+    left out: each has a URL and a root ref of its own). The ref lasts as
+    long as any other, until the frame or the page around it navigates;
+    frame needs no ref, so it is the one to use on an app that changes
+    route under you.
 
     Two honesty notes can follow the tree, both read through the browser's
     isolated inspection context, so a page cannot suppress them or write
@@ -742,6 +769,18 @@ Args schema:
     ],
     "default": null,
     "title": "Hold Ms"
+  },
+  "frame": {
+    "anyOf": [
+      {
+        "type": "string"
+      },
+      {
+        "type": "null"
+      }
+    ],
+    "default": null,
+    "title": "Frame"
   }
 }
 ```
@@ -775,7 +814,26 @@ Do one thing to a Chrome page: click, type, choose, scroll, drag, wait.
         "xpath=" never crosses a shadow boundary (XPath cannot express one),
         so prefer "css=". A selector matching several elements acts on ONE
         of them and reports "selector_matches": N, so narrow it if the count
-        surprises you.
+        surprises you. A selector searches the TOP document unless you pass
+        frame.
+    frame: resolve this call's "css=" / "xpath=" targets (ref, to_ref and
+        wait_for_ref) INSIDE one frame, named by text its URL contains: any
+        distinctive piece of the URL on that frame's ``- iframe "<url>"``
+        line in a page read, case-sensitive. This is how a selector reaches
+        into an iframe, cross-origin included, with no page read to mint a
+        ref first: chrome_act(action="click", ref="css=#save",
+        frame="checkout.example"). The text must pick out exactly one
+        frame: for ref and to_ref, none or several is refused before
+        anything is dispatched, with the frame URLs listed. "@" refs are
+        untouched (a ref already names its frame), so frame on a call with
+        no selector is refused. A wait_for_ref selector is different,
+        because the frame may only appear once the action has run: the
+        action is sent first, the frame is looked for on every poll, and a
+        frame text that never settled on one frame (none matched, or several
+        did) ends as an unmet condition with "frame_miss" saying which.
+        The result carries "frame_scope", the URL of the frame the selector
+        resolved in. Needs extension 0.39 or later: an older build ignores
+        frame and searches the top document, which a note then says.
     value: the text for fill/type, the option label or value for select, the
         key name for key (e.g. "Enter", "Tab", "Escape").
     coordinate: [x, y] viewport pixels, as an alternative target for click,
@@ -813,9 +871,9 @@ Do one thing to a Chrome page: click, type, choose, scroll, drag, wait.
         result by scroll_moved rather than assuming it landed. An unknown or stale ref refuses rather than wheeling
         the page blind. A pane made of plain text mints no ref of its
         own: target it as ref="css=..." (same selector syntax as every
-        other verb, root document only), which wheels at that element
-        exactly as an @e ref does. INSIDE a frame, where selectors do
-        not reach, use the frame's own document ref (the
+        other verb), which wheels at that element exactly as an @e ref
+        does. For a pane INSIDE a frame add frame to that selector, or
+        use the frame's own document ref (the
         "RootWebArea [ref=@eN]" line of its section in the page read):
         that wheels at the middle of that frame and measures what moves
         there. That works for CROSS-ORIGIN frames, which dispatch in
@@ -1051,8 +1109,9 @@ Do one thing to a Chrome page: click, type, choose, scroll, drag, wait.
     cannot reach into another origin's frame; act on that frame's own refs
     from the page read instead; same-origin frames accept coordinates
     normally), and so is a drag whose two ends do not sit in the same frame,
-    root to frame included. One limit: css=/xpath= targets resolve in the
-    ROOT document only; inside any frame, use the frame section's @refs.
+    root to frame included. css=/xpath= targets resolve in the ROOT
+    document unless the call passes frame, which moves them into the one
+    frame it names; an @ref needs no frame, it carries its own.
     "resolved_frame" in the payload is the frame ATTRIBUTION: the URL of
     the subframe the target resolved into, read at dispatch time. It is
     not "focused", which reports where the caret sits and does not move on
@@ -1472,7 +1531,10 @@ Run several browser commands in one round trip.
         takes no wait_for and no timeout_ms, and hold_ms belongs on a wait
         step only: a batch that breaks either rule is refused before any step
         runs. Prefer a condition on the step before it whenever the outcome
-        has a name.
+        has a name. An act step with a css= or xpath= target, and a snapshot
+        step, may carry "frame" (text the frame's URL contains) exactly as
+        chrome_act and chrome_read_page do, which is how a batch fills a form
+        inside an iframe without a read first.
 
     Use it for a known sequence, e.g. fill the name, street and city fields
     of an address form, then pick the country. On a remote connection this
