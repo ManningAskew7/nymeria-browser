@@ -1359,8 +1359,8 @@ verifying with `diff -q`.
 
 `chrome-tools-reference.md` beside this file is the VERBATIM 19-tool kit
 surface (args schema + model-facing docstring per tool), generated from the
-live code at backend commit `48768a88` / extension `d9ec188` (v0.39.0,
-2026-12-19; the `frame` scope, download reporting, the check and uncheck delivery probe,
+live code at backend commit `4ffcdb58` / extension `0e65e01` (v0.40.0,
+2026-12-28; the navigation attach, the `frame` scope, download reporting, the check and uncheck delivery probe,
 state-judged check and uncheck, the `grep` filter, word-matching
 `chrome_find`, the keyboard toggle and the fixed pause are all in it).
 It is a convenience snapshot and can lag `chrome_browser.py`; the code is

@@ -94,12 +94,21 @@ List or manage tabs in the user's Chrome. Start here to get a tab_id.
     under the same rules as chrome_navigate: the HTTP status behind the
     loaded page when the extension's page-status permission lets it be seen,
     absent meaning unknown, never OK. The other actions return immediately.
+    A "reload" of a page that asks to confirm leaving fails at once, naming
+    the "Leave site?" dialog for chrome_dialog to answer (extension 0.40 or
+    later; before it the reload waited out its time and reported success on
+    the old page). A "create" whose URL is a file, not a page, is not a tab
+    you can use: the browser downloads the file and closes the tab, so the
+    call fails saying the tab closed, or returns a tab_id that is already
+    gone. Open such a URL with chrome_navigate on an existing tab, which
+    reports the download.
 
     "close" accepts the tab's own "Leave site?" for you, but only while the
-    tab is attached. A read or an act attaches it and close itself does
-    not, so a tab you have not driven recently can refuse its own close. If
-    a close times out, run any read on the tab, close again, and if it
-    still will not go, ask the user.
+    tab is attached. A read or an act attaches it (and, from extension 0.40,
+    so do "reload" and chrome_navigate; "create" does not); close itself
+    does not, so a tab you have not driven recently can refuse its own close. If a close
+    times out, run any read on the tab, close again, and if it still will
+    not go, ask the user.
 
     A created tab opens in a browser window the user is NOT looking at when
     one exists (active within that window, so it keeps rendering), and only
@@ -151,16 +160,22 @@ Point a Chrome tab at a URL, or move through its history.
     is the exception: the browser downloads it, the tab stays on the page it
     was on, and the call SUCCEEDS with "navigated": false and "downloads"
     listing the file (suggested_filename, state, bytes). The tab's @e refs
-    are cleared all the same, so re-read before acting on it. That needs
-    extension 0.38 or later and a tab the browser session is still attached
-    to (one this turn has read or acted on; the session ends with the turn,
-    or about 2 minutes after the last command that touched the tab),
-    because the download is seen through that session. Without one the
-    call still fails as a navigation that never
-    arrived; when the failure says the server answered 2xx, or carries
-    "http_status" 200, the file is most likely downloading, so do NOT
-    navigate again to retry (that downloads it twice). Either way the file
-    lands in the Downloads folder of the machine the browser runs on (or
+    are cleared all the same, so re-read before acting on it. The download
+    is seen through the browser's debugging session, which this call
+    attaches before it navigates (extension 0.40 or later; an older one sees
+    a download only on a tab this turn had already read or acted on). When
+    that session is missing (the older extension on an untouched tab, a tab
+    sitting on a browser-internal page) the call still fails as a navigation that never arrived; when that failure
+    says the server answered 2xx, or carries "http_status" 200, the file is
+    most likely downloading, so do NOT navigate again to retry (that
+    downloads it twice). A failure that says the browser session was
+    watching and reported no download is the opposite case: no download was
+    seen, so the error it names is the cause, and a load that was merely
+    canceled can be retried. When that failure adds that the server
+    answered 2xx first, a download cannot be ruled out (that is exactly how
+    one looks), so if the URL should have been a file, navigating again may
+    fetch it a second time. A download lands
+    in the Downloads folder of the machine the browser runs on (or
     wherever that browser asks its user to save), not in this workspace. A
     download URL puts a file on the user's machine, so
     confirm with the user before navigating to one.
@@ -1647,10 +1662,15 @@ Read console messages and uncaught exceptions from a Chrome tab.
     usually names its blocker here in one read.
 
     Capture runs while the tab is being driven, not continuously, and the
-    gaps are flagged the same way chrome_network flags them: a first read
-    starts capture (nothing before it was seen), a read after a pause says
-    the lapse and how long it went unwatched, and a read that found capture
-    already live says so positively with "capture_active": true (live when
+    gaps are flagged the same way chrome_network flags them: capture starts
+    with the first command that loads, reads or acts on the tab (from
+    extension 0.40 chrome_navigate and a chrome_tabs reload start it, so
+    what a page logs while it loads is captured; a tab opened by "create"
+    is attached by its first read, which still recovers what the page
+    logged while loading), a read that had to
+    start capture itself says so (nothing before it was seen), a read after
+    a pause says the lapse and how long it went unwatched, and a read that
+    found capture already live says so positively with "capture_active": true (live when
     THIS read arrived; a lapse that an earlier command already ended was
     that command's, so this is not a continuity claim). An answer the limit
     cut says how many entries it cut (200 are buffered per tab).
@@ -1723,12 +1743,17 @@ Read the network requests a Chrome tab made, with status codes.
     out.
 
     It is not continuous, and the gaps are flagged rather than left to look
-    like silence. A first read of a tab attaches it, so nothing was captured
-    before that read; a read after a pause re-attaches it, so what the page
-    did between your commands was not seen (the note says how long the lapse
-    lasted when that is known); and a read that found capture already live
-    says so positively with "capture_active": true. Separately, a frame's LOAD-TIME
-    requests often precede capture reaching that frame (its session attaches
+    like silence. Capture starts with the first command that loads, reads or
+    acts on the tab (from extension 0.40 chrome_navigate and a chrome_tabs
+    reload start it, so a navigation's or a reload's own requests are
+    captured; a tab opened by "create" is attached by its first read, so
+    the requests of its load are not), and a read that had to start it
+    itself says so: nothing was captured before that read. A read
+    after a pause re-attaches it, so what the page did between your commands
+    was not seen (the note says how long the lapse lasted when that is
+    known); and a read that found capture already live says so positively
+    with "capture_active": true. Separately, a frame's LOAD-TIME requests
+    often precede capture reaching that frame (its session attaches
     moments after the frame starts loading), so an iframe's early requests
     being absent is not evidence they never happened. A load-time failure
     still surfaces in chrome_console as a "browser": true advisory, so check
