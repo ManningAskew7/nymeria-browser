@@ -103,28 +103,79 @@ export const TAB_LOAD_WAIT_MS = 25_000
  * it: no completion can land in the gap between trigger and listen.
  */
 export function watchForTabComplete(tabId: number, timeoutMs: number): Promise<boolean> {
-  return new Promise<boolean>((resolve) => {
-    let done = false
-    const finish = (value: boolean) => {
-      if (done) return
-      done = true
+  return armTabComplete(tabId, timeoutMs).done
+}
+
+/**
+ * The watch itself, with a way to stand it down: `cancel` removes the
+ * listeners and the timer without waiting out the bound (a timer left
+ * running keeps the service worker awake for all of it).
+ *
+ * It also ends, false, the moment the tab is REMOVED: nothing will ever
+ * complete a closed tab. Chrome closes a tab it opened on a download URL a
+ * moment after it starts loading, and the `tabs create` waiting on it rode
+ * the whole bound before it could say so (measured, 25 s).
+ */
+export function armTabComplete(
+  tabId: number,
+  timeoutMs: number,
+): { done: Promise<boolean>; cancel: () => void } {
+  let finish: (value: boolean) => void = () => undefined
+  const done = new Promise<boolean>((resolve) => {
+    let settled = false
+    finish = (value: boolean) => {
+      if (settled) return
+      settled = true
       chrome.tabs.onUpdated.removeListener(listener)
+      chrome.tabs.onRemoved.removeListener(gone)
       clearTimeout(timer)
       resolve(value)
     }
     const listener = (changedId: number, info: { status?: string }) => {
       if (changedId === tabId && info.status === 'complete') finish(true)
     }
+    const gone = (removedId: number) => {
+      if (removedId === tabId) finish(false)
+    }
     chrome.tabs.onUpdated.addListener(listener)
+    chrome.tabs.onRemoved.addListener(gone)
     const timer = setTimeout(() => finish(false), timeoutMs)
   })
+  return { done, cancel: () => finish(false) }
 }
 
-/** Wait for the tab's own load to complete, bounded. Used after a navigation. */
+/**
+ * Wait for the tab's own load to complete, bounded. Used after a navigation.
+ *
+ * Listens FIRST and reads the status second. Read-then-listen lost a
+ * completion that landed between the two, and that gap is wider than it
+ * looks: the read's answer and the `onUpdated` event travel separately, so
+ * "loading" can come back from a read answered just before the load
+ * finished, after the event for that finish was already delivered to
+ * nobody. The wait then ran its whole bound on a tab that was complete all
+ * along (measured 2026-12-28, Chrome 153, loopback pages: `navigate` and
+ * `history` answered `complete: false` after 25 s, most reliably once the
+ * browser had made a download). With the listener armed before the read, a
+ * completion either shows in the read or reaches the listener.
+ */
 export async function waitForTabComplete(tabId: number, timeoutMs: number): Promise<boolean> {
+  const armed = armTabComplete(tabId, timeoutMs)
   const existing = await chrome.tabs.get(tabId).catch(() => null)
-  if (existing?.status === 'complete') return true
-  return watchForTabComplete(tabId, timeoutMs)
+  if (existing?.status === 'complete') {
+    // Answered from the read itself, whatever the timer did meanwhile: a
+    // caller with no budget left (navigate passes what remains of its
+    // deadline) still gets the truth about a tab that is complete.
+    armed.cancel()
+    return true
+  }
+  if (!existing) {
+    // The tab is gone (closed, or Chrome closed it: a tab opened on a
+    // download URL). Nothing will ever complete it, and waiting out the
+    // bound only delayed the caller's own "the tab was closed" by 25 s.
+    armed.cancel()
+    return false
+  }
+  return armed.done
 }
 
 /**
@@ -243,7 +294,7 @@ export async function rendererResponsive(
     await acquire(tabId)
     // Released immediately, which does NOT undo the point of acquiring here:
     // the attach and its capture-domain enables have already been paid, and
-    // the 10s detach linger keeps the session warm for the probe below and
+    // the detach linger (`DETACH_LINGER_MS`) keeps the session warm for the probe below and
     // for the action after it. Holding the ref instead would leak it, since
     // there is no path back here to release it, and a refcount that never
     // returns to zero never schedules the detach: the tab would keep its

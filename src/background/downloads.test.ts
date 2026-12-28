@@ -268,9 +268,6 @@ describe('download watch (#627)', () => {
       .filter((c) => (c[0] as { sessionId?: string }).sessionId === FRAME_SESSION)
       .map((c) => c[1])
     expect(enabled).toContain('Page.enable')
-    // Chooser interception stays a root concern; arming it per frame is a
-    // separate decision (backlog #711).
-    expect(enabled).not.toContain('Page.setInterceptFileChooserDialog')
   })
 
   it('reports only downloads that began in the asked window', () => {

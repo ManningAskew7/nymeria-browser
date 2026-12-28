@@ -146,7 +146,11 @@ export function downloadShapedSince(tabId: number, since: number): boolean {
       e.error === 'canceled' &&
       typeof e.status === 'number' &&
       e.status >= 200 &&
-      e.status < 300,
+      e.status < 300 &&
+      // The two 2xx answers that end a navigation with nothing to load and
+      // nothing to save.
+      e.status !== 204 &&
+      e.status !== 205,
   )
 }
 

@@ -153,6 +153,23 @@ export function standingDialog(tabId: number): StandingDialog | null {
   return rec && rec.answering === null ? strip(rec) : null
 }
 
+/**
+ * The standing dialog that HOLDS a load the caller began at `sinceTs`, if any.
+ *
+ * Not every standing dialog does. A page dialog (alert, confirm, prompt) that
+ * was already up when the load began is closed by Chrome as the load starts:
+ * reloading or navigating is how an agent gets out from under one. Counted as
+ * a blocker, that reload answered "the navigation is paused, answer the
+ * dialog" about a dialog that was gone and a reload that had worked (measured
+ * live, 3 of 3). A "Leave site?" holds whatever is asked after it, and a
+ * dialog raised since the load began is the new document's (or the leaving
+ * one's) and is the story.
+ */
+export function holdsNavigation(tabId: number, sinceTs: number): StandingDialog | null {
+  const d = standingDialog(tabId)
+  return d && (d.type === 'beforeunload' || d.openedAt >= sinceTs) ? d : null
+}
+
 /** The most recently resolved dialog, if it resolved within the recency window. */
 export function lastResolvedDialog(tabId: number): ResolvedDialog | null {
   const r = lastResolved.get(tabId)
@@ -205,8 +222,10 @@ export function expectBeforeunloadAccept(tabId: number): void {
 export async function raceStandingDialog<T>(
   tabId: number,
   work: Promise<T>,
+  /** Set by a caller that STARTED a load: see `holdsNavigation`. */
+  sinceTs = 0,
 ): Promise<{ kind: 'work'; value: T } | { kind: 'dialog'; dialog: StandingDialog }> {
-  const sig = dialogStandingSignal(tabId)
+  const sig = dialogStandingSignal(tabId, sinceTs)
   try {
     return await Promise.race([
       work.then((value) => ({ kind: 'work' as const, value })),
@@ -217,11 +236,14 @@ export async function raceStandingDialog<T>(
   }
 }
 
-export function dialogStandingSignal(tabId: number): {
+export function dialogStandingSignal(
+  tabId: number,
+  sinceTs = 0,
+): {
   promise: Promise<StandingDialog>
   cancel: () => void
 } {
-  const current = standingDialog(tabId)
+  const current = holdsNavigation(tabId, sinceTs)
   if (current) {
     return { promise: Promise.resolve(current), cancel: () => undefined }
   }

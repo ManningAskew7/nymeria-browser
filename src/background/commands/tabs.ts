@@ -1,7 +1,14 @@
 import type { CommandResult } from '../../shared/types'
-import { expectBeforeunloadAccept } from '../dialogs'
+import { withBestEffortSession } from '../debuggerSession'
+import {
+  blockedByDialogError,
+  expectBeforeunloadAccept,
+  holdsNavigation,
+  raceStandingDialog,
+  standingDialogPayload,
+} from '../dialogs'
 import { statusPayload } from '../statusWatch'
-import { TAB_LOAD_WAIT_MS, waitForTabComplete, watchForTabComplete } from '../settle'
+import { TAB_LOAD_WAIT_MS, armTabComplete, waitForTabComplete } from '../settle'
 
 interface TabsArgs {
   action: 'list' | 'create' | 'switch' | 'close' | 'reload' | 'zoom'
@@ -97,6 +104,15 @@ export async function execTabs(args: unknown): Promise<CommandResult> {
         // payload silently missing `complete` is worse than saying so.
         return { ok: false, status: 'error', error: 'Chrome created a tab with no id' }
       }
+      // NOT attached here, unlike navigate and reload (#712). A tab id only
+      // exists once its load has begun, so an attach from here lands a few
+      // milliseconds in: measured, the document request and the page's first
+      // fetches were missed every time, while a later `chrome_network` read
+      // found capture already live and said so, which reads as "this page
+      // made no requests". Unattached, that first read says capture started
+      // with it, and the console is recovered by the enable's replay either
+      // way. Opening the tab blank and navigating it would attach before the
+      // load (main-repo #782).
       const waited = await waitForTabComplete(tab.id, TAB_LOAD_WAIT_MS)
       // Re-read: the tab handed back by create carries the state at creation,
       // so its url and title are the pre-load ones even after the wait.
@@ -108,11 +124,9 @@ export async function execTabs(args: unknown): Promise<CommandResult> {
           error: `the tab was closed while it was loading (tab_id ${tab.id})`,
         }
       }
-      // `waitForTabComplete` reads the status and only then attaches its
-      // listener, so a completion landing in that gap is missed and the wait
-      // runs to its bound. The re-read is already in hand and settles it, and
-      // without this the payload could say `status: "complete"` next to
-      // `complete: false`.
+      // A belt over the wait: the re-read is already in hand, and it is the
+      // newer fact. Without it a wait that gave up just as the load finished
+      // would put `status: "complete"` next to `complete: false`.
       const complete = waited || loaded.status === 'complete'
       return {
         ok: true,
@@ -148,35 +162,80 @@ export async function execTabs(args: unknown): Promise<CommandResult> {
     }
     case 'reload': {
       if (typeof a.tab_id !== 'number') return { ok: false, status: 'error', error: 'reload requires tab_id' }
-      const t0 = Date.now()
-      // Armed BEFORE the reload: the tab still reads `complete` from the old
-      // document at this point, so anything with an already-complete early-out
-      // would return instantly having waited for nothing.
-      const settled = watchForTabComplete(a.tab_id, TAB_LOAD_WAIT_MS)
-      try {
-        await chrome.tabs.reload(a.tab_id)
-      } catch (e) {
-        // The watcher is already armed, and its timer would otherwise keep the
-        // service worker awake for the full bound after this command returned.
-        await settled.catch(() => undefined)
-        return { ok: false, status: 'error', error: `reload failed: ${String(e)}` }
-      }
-      const complete = await settled
-      // url and title too: a reload can redirect or land on a login wall, and
-      // the agent is told to check exactly those fields after a navigation.
-      const reloaded = await chrome.tabs.get(a.tab_id).catch(() => null)
-      return {
-        ok: true,
-        status: 'success',
-        data: {
-          reloaded: a.tab_id,
-          complete,
-          ...(reloaded ? { tab: describe(reloaded) } : {}),
-          // #175: a reload re-fetches the document, so a page that started
-          // serving errors since the first load shows it here.
-          ...statusPayload(a.tab_id, t0, [reloaded?.url]),
-        },
-      }
+      const tabId = a.tab_id
+      // Attached before the reload starts and held through it (#712), best
+      // effort: reload is the named recovery for a discarded tab, which is
+      // exactly a tab that refuses the attach.
+      return withBestEffortSession(tabId, async (): Promise<CommandResult> => {
+        const t0 = Date.now()
+        // Armed BEFORE the reload: the tab still reads `complete` from the old
+        // document at this point, so anything with an already-complete early-out
+        // would return instantly having waited for nothing.
+        const watch = armTabComplete(tabId, TAB_LOAD_WAIT_MS)
+        const settled = watch.done
+        try {
+          await chrome.tabs.reload(tabId)
+        } catch (e) {
+          // The watcher is already armed, and its timer would otherwise keep
+          // the service worker awake for the full bound. Stood down, not
+          // waited out: a reload Chrome refused (a tab id that does not
+          // exist) used to take all 25 s to say so.
+          watch.cancel()
+          return { ok: false, status: 'error', error: `reload failed: ${String(e)}` }
+        }
+        // Raced against a dialog, like navigate and history (#169). The
+        // attach above is what makes this necessary: it OWNS a "Leave site?"
+        // the page being reloaded raises, so without the race the reload
+        // waited out its whole bound, answered `ok` with `complete: false`,
+        // and the dialog's grace default then quietly canceled the reload.
+        //
+        // Only a dialog that HOLDS this reload counts (`holdsNavigation`): a
+        // confirm already up when the reload began is closed by Chrome as it
+        // starts, and reloading is how an agent gets out from under one.
+        const raced = await raceStandingDialog(tabId, settled, t0)
+        const reloaded = await chrome.tabs.get(tabId).catch(() => null)
+        // Belt, as in navigate: a dialog standing NOW is the story whichever
+        // side won.
+        const dialog = raced.kind === 'dialog' ? raced.dialog : holdsNavigation(tabId, t0)
+        if (dialog) {
+          return {
+            ok: false,
+            status: 'error',
+            error: blockedByDialogError(tabId, dialog),
+            data: {
+              tab_id: tabId,
+              // Where the tab is now: the old document under a "Leave
+              // site?", the reloaded one when IT raised the dialog.
+              url: reloaded?.url,
+              dialog: standingDialogPayload(tabId, dialog),
+            },
+          }
+        }
+        if (!reloaded) {
+          // Closed under the reload. `reloaded: <id>` with no tab beside it
+          // read as a success on a tab that no longer exists.
+          return {
+            ok: false,
+            status: 'error',
+            error: `the tab was closed while it was reloading (tab_id ${tabId})`,
+          }
+        }
+        const complete = raced.kind === 'work' && raced.value
+        // url and title too: a reload can redirect or land on a login wall, and
+        // the agent is told to check exactly those fields after a navigation.
+        return {
+          ok: true,
+          status: 'success',
+          data: {
+            reloaded: tabId,
+            complete,
+            tab: describe(reloaded),
+            // #175: a reload re-fetches the document, so a page that started
+            // serving errors since the first load shows it here.
+            ...statusPayload(tabId, t0, [reloaded.url]),
+          },
+        }
+      })
     }
     case 'zoom': {
       if (typeof a.tab_id !== 'number') return { ok: false, status: 'error', error: 'zoom requires tab_id' }

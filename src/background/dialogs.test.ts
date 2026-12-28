@@ -10,11 +10,14 @@ import {
 import {
   answerStandingDialog,
   chooserInterceptedSince,
+  recentChooser,
   clearTabDialogState,
   describeResolution,
   dialogStandingSignal,
   expectBeforeunloadAccept,
+  holdsNavigation,
   lastResolvedDialog,
+  raceStandingDialog,
   resetDialogsForTests,
   resolvedDialogSince,
   standingDialog,
@@ -258,6 +261,71 @@ describe('signals and chooser records', () => {
     expect(seen).toBe('beforeunload')
   })
 
+  /**
+   * Which standing dialog holds a load the caller started. Measured live: a
+   * confirm already up when a reload began was closed by Chrome as the
+   * reload ran, and counting it answered "the navigation is paused, answer
+   * the dialog" about a reload that had worked and a dialog that was gone.
+   */
+  describe('a dialog that holds a load', () => {
+    it('is not a page dialog that was already up when the load began', async () => {
+      mockCdp()
+      const fire = cdpEvents()
+      fire(TAB, 'Page.javascriptDialogOpening', { type: 'confirm', message: 'Sure?' })
+      await vi.advanceTimersByTimeAsync(1_000)
+      const loadBegan = Date.now()
+
+      expect(standingDialog(TAB)?.type, 'it IS standing').toBe('confirm')
+      expect(holdsNavigation(TAB, loadBegan)).toBeNull()
+
+      let won: string | null = null
+      void raceStandingDialog(TAB, new Promise<never>(() => {}), loadBegan).then(
+        (r) => (won = r.kind),
+      )
+      await vi.advanceTimersByTimeAsync(0)
+      expect(won, 'the race must not be won by the old dialog').toBeNull()
+    })
+
+    it('is a "Leave site?" whenever it opened', async () => {
+      mockCdp()
+      const fire = cdpEvents()
+      fire(TAB, 'Page.javascriptDialogOpening', { type: 'beforeunload', message: '' })
+      await vi.advanceTimersByTimeAsync(1_000)
+
+      expect(holdsNavigation(TAB, Date.now())?.type).toBe('beforeunload')
+      const raced = await raceStandingDialog(TAB, new Promise<never>(() => {}), Date.now())
+      expect(raced.kind).toBe('dialog')
+    })
+
+    it('is a page dialog raised after the load began, and wins the race when it opens', async () => {
+      mockCdp()
+      const fire = cdpEvents()
+      const loadBegan = Date.now()
+      let won: string | null = null
+      void raceStandingDialog(TAB, new Promise<never>(() => {}), loadBegan).then(
+        (r) => (won = r.kind),
+      )
+      await vi.advanceTimersByTimeAsync(200)
+      expect(won).toBeNull()
+
+      fire(TAB, 'Page.javascriptDialogOpening', { type: 'confirm', message: 'Load me?' })
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect(won).toBe('dialog')
+      expect(holdsNavigation(TAB, loadBegan)?.type).toBe('confirm')
+    })
+
+    it('with no start time counts any standing dialog, as act waits rely on', async () => {
+      mockCdp()
+      const fire = cdpEvents()
+      fire(TAB, 'Page.javascriptDialogOpening', { type: 'confirm', message: 'Sure?' })
+      await vi.advanceTimersByTimeAsync(1_000)
+
+      const raced = await raceStandingDialog(TAB, new Promise<never>(() => {}))
+      expect(raced.kind).toBe('dialog')
+    })
+  })
+
   it('records an intercepted chooser with its since-window', () => {
     mockCdp()
     const fire = cdpEvents()
@@ -270,6 +338,30 @@ describe('signals and chooser records', () => {
       chooserInterceptedSince(TAB, Date.now() + 1),
       'an old interception must not fail a new act',
     ).toBeNull()
+  })
+
+  it("records a chooser a cross-origin frame's session reported, for the tab (#711)", () => {
+    // Since #711 each frame session is armed, and Chrome reports an in-frame
+    // chooser on THAT session. The act verdict asks by tab and time, so the
+    // record must not depend on which session spoke.
+    mockCdp()
+    installCdpEventRouter()
+    const addListener = chrome.debugger.onEvent.addListener as unknown as ReturnType<typeof vi.fn>
+    const route = addListener.mock.calls.at(-1)![0] as (
+      source: { tabId?: number; sessionId?: string },
+      method: string,
+      params: unknown,
+    ) => void
+    const before = Date.now()
+
+    route({ tabId: TAB, sessionId: 'FRAME-SESSION-9' }, 'Page.fileChooserOpened', {
+      frameId: 'F9',
+      mode: 'selectSingle',
+      backendNodeId: 12,
+    })
+
+    expect(chooserInterceptedSince(TAB, before)).toMatchObject({ mode: 'selectSingle' })
+    expect(recentChooser(TAB)?.mode, 'the health read sees it too').toBe('selectSingle')
   })
 })
 

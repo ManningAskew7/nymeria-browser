@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { rendererResponsive, settle } from './settle'
+import { rendererResponsive, settle, waitForTabComplete } from './settle'
 import type { SettleResult } from './settle'
 import { DETACH_LINGER_MS, isAttached, resetForTests as resetDebugger } from './debuggerSession'
 
@@ -204,5 +204,146 @@ describe('settle probe execution', () => {
     expect(result.settled).toBe(true)
     expect(result.reason).toBe('quiet')
     expect(result.ms).toBeGreaterThanOrEqual(40)
+  })
+})
+
+/**
+ * The failure these cover, measured on a real Chrome 153 (2026-12-28): a
+ * navigation to a fast page answered `complete: false` after the full 25 s
+ * wait while the tab had been complete all along. The status read and the
+ * `tabs.onUpdated` event travel separately, so "loading" can come back from a
+ * read that was answered just before the load finished, with the event for
+ * that finish already delivered, to nobody. Listening before reading is what
+ * closes it.
+ */
+describe('waitForTabComplete', () => {
+  type Listener = (id: number, info: { status?: string }) => void
+
+  function installTabs(get: (fire: () => void) => Promise<{ status: string } | null>) {
+    const listeners: Listener[] = []
+    const removed: Array<(id: number) => void> = []
+    const fire = () => {
+      for (const l of [...listeners]) l(TAB, { status: 'complete' })
+    }
+    const close = (id = TAB) => {
+      for (const l of [...removed]) l(id)
+    }
+    const registry = <T,>(list: T[]) => ({
+      addListener: vi.fn((l: T) => list.push(l)),
+      removeListener: vi.fn((l: T) => {
+        const i = list.indexOf(l)
+        if (i >= 0) list.splice(i, 1)
+      }),
+    })
+    ;(chrome.tabs as unknown) = {
+      get: vi.fn(() => get(fire)),
+      onUpdated: registry(listeners),
+      onRemoved: registry(removed),
+    }
+    return { listeners, removed, fire, close }
+  }
+
+  it('sees a completion that lands while the status read is in flight', async () => {
+    vi.useFakeTimers()
+    try {
+      // The read answers "loading", and the completion event is delivered
+      // before that answer is.
+      installTabs(async (fire) => {
+        fire()
+        return { status: 'loading' }
+      })
+
+      let answer: boolean | undefined
+      void waitForTabComplete(TAB, 25_000).then((v) => (answer = v))
+      await vi.advanceTimersByTimeAsync(50)
+
+      expect(answer, 'must not ride the whole wait for a load that finished').toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('answers at once for a tab that already reads complete, and leaves nothing armed', async () => {
+    vi.useFakeTimers()
+    try {
+      const { listeners } = installTabs(async () => ({ status: 'complete' }))
+
+      expect(await waitForTabComplete(TAB, 25_000)).toBe(true)
+      expect(listeners, 'a listener left behind fires on some later load').toHaveLength(0)
+      expect(vi.getTimerCount(), 'a timer left behind keeps the worker awake').toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('gives up at once on a tab that no longer exists', async () => {
+    // Chrome closes a tab it opened for a download; the wait used to ride
+    // its whole bound before the caller could say the tab was gone.
+    vi.useFakeTimers()
+    try {
+      const { listeners } = installTabs(async () => null)
+
+      let answer: boolean | undefined
+      void waitForTabComplete(TAB, 25_000).then((v) => (answer = v))
+      await vi.advanceTimersByTimeAsync(50)
+
+      expect(answer).toBe(false)
+      expect(listeners).toHaveLength(0)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('gives up the moment the tab closes mid-wait, and only for its own tab', async () => {
+    // Measured: Chrome closes a tab it opened on a download URL a moment
+    // AFTER the status read saw it loading, and the create that was waiting
+    // on it rode all 25 s before it could say the tab was gone.
+    vi.useFakeTimers()
+    try {
+      const { close, listeners, removed } = installTabs(async () => ({ status: 'loading' }))
+
+      let answer: boolean | undefined
+      void waitForTabComplete(TAB, 25_000).then((v) => (answer = v))
+      await vi.advanceTimersByTimeAsync(50)
+      close(TAB + 1)
+      await vi.advanceTimersByTimeAsync(50)
+      expect(answer, 'another tab closing is not this one').toBeUndefined()
+
+      close()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(answer).toBe(false)
+      expect(listeners).toHaveLength(0)
+      expect(removed).toHaveLength(0)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('reads complete even with no time left to wait', async () => {
+    // navigate passes whatever is left of its deadline, which can be zero.
+    installTabs(async () => ({ status: 'complete' }))
+
+    expect(await waitForTabComplete(TAB, 0)).toBe(true)
+  })
+
+  it('waits for the event when the tab is still loading, and gives up at the bound', async () => {
+    vi.useFakeTimers()
+    try {
+      const { fire, listeners } = installTabs(async () => ({ status: 'loading' }))
+
+      const late = waitForTabComplete(TAB, 1_000)
+      await vi.advanceTimersByTimeAsync(400)
+      fire()
+      expect(await late).toBe(true)
+
+      const never = waitForTabComplete(TAB, 1_000)
+      await vi.advanceTimersByTimeAsync(1_001)
+      expect(await never).toBe(false)
+      expect(listeners).toHaveLength(0)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

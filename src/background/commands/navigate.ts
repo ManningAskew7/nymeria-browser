@@ -1,10 +1,11 @@
 import type { CommandResult } from '../../shared/types'
 import {
   blockedByDialogError,
+  holdsNavigation,
   raceStandingDialog,
-  standingDialog,
   standingDialogPayload,
 } from '../dialogs'
+import type { StandingDialog } from '../dialogs'
 import {
   commitSeq,
   commitSince,
@@ -13,8 +14,10 @@ import {
   sameDocumentSince,
   waitForNavSignal,
 } from '../navWatch'
+import { domainEnabled, withBestEffortSession } from '../debuggerSession'
 import { clear as clearRefs } from '../snapshotRefs'
 import { downloadsSince, MAX_DOWNLOADS_IN_RESULT } from '../downloads'
+import { downloadShapedSince } from '../networkBuffer'
 import { statusPayload } from '../statusWatch'
 import { DEFAULT_QUIET_MS, TAB_LOAD_WAIT_MS, settle, waitForTabComplete } from '../settle'
 
@@ -151,11 +154,28 @@ function neverStartedError(stayedOn: string | undefined, requested: string): str
   )
 }
 
+/**
+ * A 2xx answer to a navigation that then never arrived: how a download reads
+ * from here. 204 and 205 are the 2xx answers that end a navigation with no
+ * download.
+ */
+function couldBeDownload(httpStatus: number | undefined): boolean {
+  return (
+    typeof httpStatus === 'number' &&
+    httpStatus >= 200 &&
+    httpStatus < 300 &&
+    httpStatus !== 204 &&
+    httpStatus !== 205
+  )
+}
+
 function abortedError(
   stayedOn: string | undefined,
   requested: string,
   reason: string | null,
-  httpStatus?: number,
+  httpStatus: number | undefined,
+  watched: boolean,
+  downloadShaped: boolean,
 ): string {
   // The auth class gets its own copy (#166, measured 2026-08-15): the site
   // demanded an HTTP login and Chrome cancelled the prompt instead of
@@ -176,19 +196,50 @@ function abortedError(
     )
   }
   const named = reason ? ` (Chrome reported ${reason})` : ''
+  // WATCHED (#712): the debugger session was attached, with its Page domain
+  // answering, from before the navigation began, and it reported no
+  // download. The unwatched copies below would then send the agent the wrong
+  // way ("the file is most likely saving, do not navigate again" about a
+  // load that was simply canceled). Stated as what was observed ("reported
+  // no download"), never as what happened: the events are Chrome's, and
+  // deprecated (`downloads.ts`: degraded, never wrong). So after a 2xx
+  // answer, which is exactly how a download reads, the copy still stops
+  // short of calling a retry safe. The 2xx is known two ways: the
+  // page-status grant's `httpStatus`, and `downloadShaped`, the session's
+  // own network record of a Document that got a 2xx and was then canceled,
+  // which needs no grant (most desktops have not given it). It does not send
+  // the reader to chrome_health: that list is filled by the same events
+  // whose loss this hedges. And only Chrome's own ERR_ABORTED gets the
+  // "something canceled it" reading: any other error names its cause.
+  if (watched) {
+    const answered = typeof httpStatus === 'number' ? `, after the server answered ${httpStatus}` : ''
+    const head =
+      `the navigation to ${requested} started but never arrived${named}${answered}. ` +
+      'The browser session was watching and reported no download'
+    const tail = ` The tab is still on ${stayedOn ?? 'its previous page'}.`
+    if (reason && reason !== 'net::ERR_ABORTED') {
+      return `${head}; the error Chrome reported is the cause.${tail}`
+    }
+    if (downloadShaped || couldBeDownload(httpStatus)) {
+      return (
+        `${head}, so the site or an extension most likely canceled the load, or ` +
+        'Chrome blocked it. But the server answered 2xx before the load was dropped, ' +
+        'which is also exactly how a download looks: if this URL should be a file, ' +
+        `navigating again may download it a second time.${tail}`
+      )
+    }
+    return (
+      `${head}, so the site or an extension canceled the load, or Chrome blocked it.${tail}`
+    )
+  }
   // A 2xx and then an abort is how a download reads from here (#627): the
   // server answered, and Chrome handed the response to the download instead
-  // of loading it. Without a debugger session there is no download event to
-  // confirm it, so this stays a failure, but the copy must stop an agent
-  // from navigating again to "retry", which downloads the file twice. 204
-  // and 205 are the 2xx answers that end a navigation with no download.
-  const answered2xx =
-    typeof httpStatus === 'number' &&
-    httpStatus >= 200 &&
-    httpStatus < 300 &&
-    httpStatus !== 204 &&
-    httpStatus !== 205
-  if (answered2xx) {
+  // of loading it. With no debugger session (the attach was refused: the tab
+  // sat on a page the debugger may not touch, or was discarded) there is no
+  // download event to confirm it, so this stays a failure, but the copy must
+  // stop an agent from navigating again to "retry", which downloads the file
+  // twice.
+  if (couldBeDownload(httpStatus)) {
     return (
       `the navigation to ${requested} started but never arrived${named}, after the ` +
       `server answered ${httpStatus}. That is what a download looks like: the file is ` +
@@ -214,6 +265,21 @@ export async function execNavigate(args: unknown): Promise<CommandResult> {
   if (!isAllowedUrl(a.url)) {
     return { ok: false, status: 'error', error: 'url must be http:// or https://' }
   }
+  // Attached BEFORE the navigation starts, and held until its outcome is
+  // known (#712). The navigation itself never needs the session (it is
+  // driven from the browser process, which is why it works on a wedged tab),
+  // so the attach is best effort and a refusal changes nothing below. What
+  // it buys when it lands: the download event that turns "started but never
+  // arrived" into "the file is downloading" on a tab nothing had touched
+  // yet, console and network capture of the load itself, and ownership of a
+  // beforeunload the page being left raises. The enables are not awaited:
+  // they are dispatched before `tabs.update` is, and the browser-side half
+  // of each (which is what sees a navigation request and a download) runs
+  // when its message is processed.
+  return withBestEffortSession(a.tab_id, (held) => navigate(a, held))
+}
+
+async function navigate(a: NavigateArgs, held: boolean): Promise<CommandResult> {
   const seqBefore = commitSeq(a.tab_id)
   const t0 = Date.now()
   const tab = await chrome.tabs.update(a.tab_id, { url: a.url })
@@ -222,10 +288,16 @@ export async function execNavigate(args: unknown): Promise<CommandResult> {
   // Raced against a dialog opening (#169): a beforeunload holds the tab on
   // its old page, and riding the wait out against a known, named cause would
   // be the old dishonest shape with the answer standing right there.
-  const outcome = await raceStandingDialog(a.tab_id, navigationOutcome(a.tab_id, seqBefore, t0))
+  // Only a dialog that HOLDS this navigation (`holdsNavigation`): a page
+  // dialog already up when it began is closed by Chrome as it starts.
+  const outcome = await raceStandingDialog(
+    a.tab_id,
+    navigationOutcome(a.tab_id, seqBefore, t0),
+    t0,
+  )
   const finalTab = await chrome.tabs.get(a.tab_id).catch(() => null)
 
-  const dialogResult = (d: NonNullable<ReturnType<typeof standingDialog>>): CommandResult => ({
+  const dialogResult = (d: StandingDialog): CommandResult => ({
     ok: false,
     status: 'error',
     error: blockedByDialogError(a.tab_id, d),
@@ -247,8 +319,12 @@ export async function execNavigate(args: unknown): Promise<CommandResult> {
   // Belt over the race: whichever branch won, a dialog standing NOW is the
   // story (the outcome work can finish off the OLD document's state in the
   // same instant a beforeunload opens).
-  const belt = standingDialog(a.tab_id)
+  const belt = holdsNavigation(a.tab_id, t0)
   if (belt) return dialogResult(belt)
+  // Closed under the navigation, whatever the signals said first: a commit
+  // followed by the tab closing used to answer `ok` with `complete: false`
+  // and the OLD page's url, about a tab that no longer exists.
+  if (!finalTab) return tabGone()
 
   const nav = outcome.value
   switch (nav.kind) {
@@ -293,9 +369,10 @@ export async function execNavigate(args: unknown): Promise<CommandResult> {
       const settled = await raceStandingDialog(
         a.tab_id,
         settle(a.tab_id, { quietMs: DEFAULT_QUIET_MS, maxMs: SAME_DOCUMENT_SETTLE_MAX_MS }),
+        t0,
       )
       if (settled.kind === 'dialog') return dialogResult(settled.dialog)
-      const settledDialog = standingDialog(a.tab_id)
+      const settledDialog = holdsNavigation(a.tab_id, t0)
       if (settledDialog) return dialogResult(settledDialog)
       const after = await chrome.tabs.get(a.tab_id).catch(() => null)
       // The tab can close inside the pause. The pre-pause record would still
@@ -364,7 +441,9 @@ export async function execNavigate(args: unknown): Promise<CommandResult> {
       // reported as a failure, an agent navigates again and downloads the
       // file twice. `navigated: false` keeps the other half honest, since
       // the tab is still where it was. The abort signal already waited
-      // ERROR_SETTLE_MS, far longer than the event takes to arrive.
+      // ERROR_SETTLE_MS, far longer than the event takes to arrive. Since
+      // #712 the session is attached by this command itself, so a first
+      // navigation on a tab nothing had touched is confirmed too.
       const downloads = downloadsSince(a.tab_id, t0)
       if (downloads.length) {
         return {
@@ -385,7 +464,17 @@ export async function execNavigate(args: unknown): Promise<CommandResult> {
       return {
         ok: false,
         status: 'error',
-        error: abortedError((finalTab ?? tab)?.url, a.url, nav.error, httpStatus),
+        error: abortedError(
+          (finalTab ?? tab)?.url,
+          a.url,
+          nav.error,
+          httpStatus,
+          // Read at the verdict: `held` says a session was attached before
+          // the navigation, the domain check that its Page events (where a
+          // download reports) were actually flowing.
+          held && domainEnabled(a.tab_id, 'Page'),
+          downloadShapedSince(a.tab_id, t0),
+        ),
         data: {
           tab_id: a.tab_id,
           url: (finalTab ?? tab)?.url,

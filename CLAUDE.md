@@ -641,8 +641,16 @@ rosters and refusals can tell the two kinds apart. Consequences:
     session only, which is why `FRAME_CAPTURE_DOMAINS` now has `Page`.
     Measured with it on and off: dialog events do NOT move (a frame's
     `alert` still opens on the root session), so dialog ownership is
-    untouched. File-chooser interception is still root-only, so a file
-    input inside a cross-origin frame is not intercepted (main-repo #711).
+    untouched. File-chooser interception rides the same per-frame enable
+    since #711 (v0.40.0): it is armed PER SESSION, and a chooser opened
+    inside a cross-origin frame fires `Page.fileChooserOpened` on that
+    frame's session only (measured: with the root alone armed nothing
+    fired and the OS picker opened, on the headless rig a window nobody
+    can dismiss). `dialogs.ts` records it for the TAB whichever session
+    reported it, and the refusal for an in-frame target says the upload
+    selector needs `frame=` too (the hidden input is in that frame); for a
+    ref-less key press the frame is the one the keystroke entered
+    (`extra.resolved_frame`, not `selectorFacts`).
   - The mark is by URL (the event carries no request id an extension can
     join on): the newest Document request for it that Chrome CANCELED or
     that is still in flight (the two events arrive in either order), never
@@ -672,10 +680,102 @@ rosters and refusals can tell the two kinds apart. Consequences:
     be megabytes) and filenames at 200. The backend masks token parameters
     in `downloads[].url` exactly as it does for `failed_requests`.
   - `navigate` to a file URL returns `ok` with `navigated: false` and
-    `downloads` when a session was ALREADY attached (navigate itself never
-    attaches, so a first navigate on a fresh tab still fails; with the
-    page-status grant, a 2xx-then-abort gets copy that warns off the
-    retry). Attaching in navigate is main-repo #712.
+    `downloads`. Since #712 (v0.40.0) it attaches for itself, so a first
+    navigate on an untouched tab is confirmed too; only when that attach is
+    refused does the old failure remain (with the page-status grant, a
+    2xx-then-abort gets copy that warns off the retry).
+- Commands that LOAD a page in an existing tab attach it like a read does
+  (#712, v0.40.0; `withBestEffortSession` in debuggerSession.ts):
+  `navigate`, `tabs` reload, `history`. They drive the tab from the browser
+  process and never needed a session, so before this the load they caused
+  was unwatched: no download event (a first navigate to a file URL failed),
+  no console or network capture of the load, no ownership of a
+  `beforeunload` on the page being left (it read as "never started").
+  Traps:
+  - BEST EFFORT, never a precondition. `tryAcquire` returns false and the
+    command runs exactly as before when the attach is refused (a
+    `chrome://` page, a discarded tab, whose revival IS a navigate or
+    reload, another extension's debugger) or outlives
+    `BEST_EFFORT_ATTACH_MS` (2 s, far under the 15 s CDP deadline:
+    navigating away is the recovery for a wedged tab; it plus
+    `TAB_LOAD_WAIT_MS` must stay under the backend's 30 s, pinned by test).
+    A late attach releases itself; a leaked ref pins the debugging banner
+    for the life of the worker. DevTools open on the tab does NOT refuse
+    the attach (measured; an earlier draft of the comments said it did).
+  - The hold is a plain refcount, held until the command RETURNS (the
+    download is decided by the answer, long after the request went out) and
+    ended by the turn-end `releaseAllHolds` like any other: a navigate-only
+    turn leaves nothing attached (measured).
+  - OWNING a dialog obliges the command to race it. `reload` now fails at
+    once naming a "Leave site?" (`raceStandingDialog` plus the belt, as in
+    `navigate` and `history`). The first cut attached without the race: the
+    reload waited 25 s, answered `ok` with `complete: false`, and the
+    dialog's 60 s grace default then canceled it silently (review catch,
+    reproduced live). Any new command that attaches must do the same.
+  - Only a dialog that HOLDS the load counts (`holdsNavigation` in
+    dialogs.ts, the `sinceTs` argument of `raceStandingDialog`): a
+    "Leave site?" always, any other dialog only if it opened after the
+    command began. A page `confirm` already standing is closed by Chrome
+    when the load starts (reloading is how an agent gets out from under
+    one), and counted, the command answered "paused, answer the dialog"
+    about a load that had worked and a dialog that was gone (measured 3 of
+    3 on reload; `navigate` and `history` had the same false failure
+    before this pass). Act's wait race passes no start time and still
+    counts any standing dialog. Test seam: command tests mock
+    `holdsNavigation`, not `standingDialog`.
+  - A tab that closes under `navigate`, reload or `history` is reported as
+    closed (they used to answer `ok` with `complete: false`, navigate with
+    the old page's url), and a reload Chrome refuses answers at once (it
+    used to wait out the 25 s watch it had armed: `armTabComplete` has a
+    `cancel`).
+  - `tabs create` is deliberately NOT attached. Its tab id exists only once
+    the load has begun, so the attach landed mid-load: the document request
+    and the page's first fetches were missed every time (measured), and a
+    later `chrome_network` read then answered `capture_active: true` over a
+    list missing them, where the unattached read says
+    `capture_started_now` and the backend adds "an empty list says
+    nothing". Console is recovered by the enable's replay either way. The
+    real fix is main-repo #782: create the tab blank and run `navigate` on
+    it (prototyped in review: 6 of 6 downloads confirmed, the document
+    request captured, ~20 ms dearer, `back` cannot reach the blank page;
+    it changes create's failure shapes, so it was not folded in here).
+    Until then `create` on a download URL fails fast as "the tab was
+    closed while it was loading", or sometimes returns a tab id that is
+    already gone.
+  - The enables are not awaited. A claim that something did NOT happen needs
+    more than "attached": the aborted-navigation copy says "reported no
+    download" only when `held && domainEnabled(tab, 'Page')`, and otherwise
+    keeps the unwatched hedge (2xx then abort is probably a download, do
+    not retry). Even watched, it reports an observation, never "nothing
+    downloaded": after a 2xx (not 204/205) it still says a retry may fetch
+    a file twice, because the download events are deprecated and
+    `downloads.ts` promises degraded, never wrong. The 2xx is known two
+    ways, the status grant's `http_status` OR the session's own network
+    record (`downloadShapedSince`), since most desktops have not given the
+    grant. It must not send the reader to `chrome_health`: that list is
+    filled by the same events (review catch, confirmed on a build with the
+    events removed). Only `net::ERR_ABORTED` gets the "something canceled
+    the load" reading; any other error is left to name its own cause.
+  - Cost, measured (Chrome 153, loopback): a cold cross-site navigate is
+    ~59 ms with the attach against 52 to 61 ms without. A page can now see
+    the debugger DURING its load: the timing check the `devtools-detector`
+    library uses read "open" on every v0.40 navigate and reload and never
+    on v0.39 (the error-stack getter trick fires on neither). The banner
+    reflow could not be measured on the rig (Chrome for Testing under Xvfb
+    showed no viewport change at attach); on a desktop Chrome it now lands
+    at the navigation instead of at the first read.
+- `waitForTabComplete` LISTENS BEFORE IT READS (v0.40.0, settle.ts). The
+  status read and the `tabs.onUpdated` event travel separately, so
+  read-then-listen could get "loading" back after the completion event had
+  already been delivered to nobody, and the wait rode its whole 25 s bound
+  on a complete tab: `navigate` and `history` answered `complete: false`
+  after 25 s (measured on v0.39.0, loopback pages, most reliably once the
+  browser had made a download; gone with the listener armed first). The
+  read still answers for a tab that is complete with no budget left, and
+  the wait ends false at once for a tab that is gone at the read or is
+  REMOVED mid-wait (`tabs.onRemoved`; a closed tab used to cost the whole
+  bound). `tabs create` keeps its own re-read as a belt. Test mocks that
+  replace `chrome.tabs` wholesale need `onRemoved` with both methods.
 - `check`/`uncheck` judge a control by the state IT reports (#706,
   v0.37.0; `checkState` in act.ts): a native checkbox or radio by its own
   property (`nativeCheckState`: an `indeterminate` box reads `mixed`),

@@ -2,7 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   acquire,
   activeTabs,
+  BEST_EFFORT_ATTACH_MS,
   DETACH_LINGER_MS,
+  domainEnabled,
   installCdpEventRouter,
   installDetachHandler,
   isAttached,
@@ -12,6 +14,8 @@ import {
   releaseAllHolds,
   resetForTests,
   sendCommand,
+  tryAcquire,
+  withBestEffortSession,
 } from '../debuggerSession'
 
 beforeEach(() => {
@@ -95,6 +99,124 @@ describe('turn-end release (#191)', () => {
     release(7)
     await vi.advanceTimersByTimeAsync(DETACH_LINGER_MS + 1_000)
     expect(chrome.debugger.detach).toHaveBeenCalledTimes(1)
+  })
+})
+
+/**
+ * The hold the navigation commands take (#712). They work without a session,
+ * so every way an attach fails must come back as "no hold", never as a throw
+ * and never as a ref nobody releases (which pins Chrome's debugging banner).
+ */
+describe('best-effort hold (#712)', () => {
+  it('holds an attached session until the caller releases it', async () => {
+    expect(await tryAcquire(7, BEST_EFFORT_ATTACH_MS)).toBe(true)
+    expect(isAttached(7)).toBe(true)
+
+    // Held: the turn-end release must leave it alone.
+    releaseAllHolds()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(chrome.debugger.detach).not.toHaveBeenCalled()
+
+    release(7)
+    await vi.advanceTimersByTimeAsync(DETACH_LINGER_MS + 1_000)
+    expect(chrome.debugger.detach).toHaveBeenCalledTimes(1)
+  })
+
+  it('joins a session that is already attached instead of attaching again', async () => {
+    await acquire(7)
+    expect(await tryAcquire(7, BEST_EFFORT_ATTACH_MS)).toBe(true)
+    expect(chrome.debugger.attach).toHaveBeenCalledTimes(1)
+  })
+
+  it('answers false, and strands no ref, when Chrome refuses the attach', async () => {
+    ;(chrome.debugger.attach as unknown) = vi.fn(async () => {
+      throw new Error('Another debugger is already attached to the tab with id: 7.')
+    })
+    expect(await tryAcquire(7, BEST_EFFORT_ATTACH_MS)).toBe(false)
+    expect(isAttached(7)).toBe(false)
+
+    // DevTools closes: an ordinary cycle must still reach zero and detach.
+    ;(chrome.debugger.attach as unknown) = vi.fn(async () => undefined)
+    await acquire(7)
+    release(7)
+    await vi.advanceTimersByTimeAsync(DETACH_LINGER_MS + 1_000)
+    expect(chrome.debugger.detach).toHaveBeenCalledTimes(1)
+  })
+
+  it('answers false for a discarded tab rather than throwing its reload advice', async () => {
+    const tabs = (chrome.tabs as unknown as { _tabs: { id: number; discarded?: boolean }[] })._tabs
+    tabs.push({ id: 58, discarded: true })
+    expect(await tryAcquire(58, BEST_EFFORT_ATTACH_MS)).toBe(false)
+    expect(chrome.debugger.attach).not.toHaveBeenCalled()
+  })
+
+  it('gives up on an attach that outlives the wait, and releases it when it lands', async () => {
+    let land: () => void = () => {}
+    ;(chrome.debugger.attach as unknown) = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          land = resolve
+        }),
+    )
+    const attempt = tryAcquire(7, 500)
+    await vi.advanceTimersByTimeAsync(499)
+    let answered: boolean | undefined
+    void attempt.then((v) => {
+      answered = v
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(answered, 'still inside the wait').toBeUndefined()
+    await vi.advanceTimersByTimeAsync(2)
+    expect(await attempt).toBe(false)
+
+    // The attach lands late. The caller was told it holds nothing, so the
+    // helper must let go itself: idle, and gone after the linger.
+    land()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(isAttached(7)).toBe(true)
+    await vi.advanceTimersByTimeAsync(DETACH_LINGER_MS + 1_000)
+    expect(chrome.debugger.detach).toHaveBeenCalledTimes(1)
+  })
+
+  it('withBestEffortSession tells the work whether it holds, and releases after a throw', async () => {
+    const seen: boolean[] = []
+    await expect(
+      withBestEffortSession(7, async (held) => {
+        seen.push(held)
+        throw new Error('the work failed')
+      }),
+    ).rejects.toThrow('the work failed')
+    expect(seen).toEqual([true])
+    releaseAllHolds()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(chrome.debugger.detach, 'no holder left').toHaveBeenCalledTimes(1)
+  })
+
+  it('withBestEffortSession runs the work without a hold when the attach is refused', async () => {
+    ;(chrome.debugger.attach as unknown) = vi.fn(async () => {
+      throw new Error('Cannot access a chrome:// URL')
+    })
+    const answer = await withBestEffortSession(7, async (held) => (held ? 'held' : 'bare'))
+    expect(answer).toBe('bare')
+  })
+
+  it('domainEnabled is true only once that domain answered on an attached tab', async () => {
+    let answerPage: () => void = () => {}
+    ;(chrome.debugger.sendCommand as unknown) = vi.fn((_t: unknown, method: string) =>
+      method === 'Page.enable'
+        ? new Promise<object>((resolve) => {
+            answerPage = () => resolve({})
+          })
+        : Promise.resolve({}),
+    )
+    expect(domainEnabled(7, 'Page'), 'never attached').toBe(false)
+    await acquire(7)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(domainEnabled(7, 'Network')).toBe(true)
+    expect(domainEnabled(7, 'Page'), 'sent, not yet answered').toBe(false)
+    answerPage()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(domainEnabled(7, 'Page')).toBe(true)
   })
 })
 
@@ -367,6 +489,80 @@ describe('capture domains at attach (#169)', () => {
         {},
       )
     }
+  })
+
+  it('arms chooser interception on every cross-origin frame session, after its own Page.enable (#711)', async () => {
+    // Interception is per session: with the root alone armed, a chooser
+    // opened inside a cross-origin frame fired nothing anywhere and the OS
+    // picker opened (measured, Chrome 153). A frame nested inside a frame
+    // announces on its parent's session and must be armed the same way.
+    const send = vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => ({}))
+    ;(chrome.debugger.sendCommand as unknown) = send
+    installCdpEventRouter()
+    const addListener = chrome.debugger.onEvent.addListener as unknown as ReturnType<typeof vi.fn>
+    const emit = addListener.mock.calls.at(-1)?.[0] as (
+      source: { tabId: number; sessionId?: string },
+      method: string,
+      params: unknown,
+    ) => void
+
+    await acquire(7)
+    await vi.advanceTimersByTimeAsync(0)
+    send.mockClear()
+    emit({ tabId: 7 }, 'Target.attachedToTarget', {
+      sessionId: 'FRAME-OUTER',
+      targetInfo: { targetId: 'F-OUTER', type: 'iframe', url: 'https://embed.example/outer' },
+    })
+    emit({ tabId: 7, sessionId: 'FRAME-OUTER' }, 'Target.attachedToTarget', {
+      sessionId: 'FRAME-INNER',
+      targetInfo: { targetId: 'F-INNER', type: 'iframe', url: 'https://upload.example/inner' },
+    })
+    await vi.advanceTimersByTimeAsync(0)
+
+    for (const sessionId of ['FRAME-OUTER', 'FRAME-INNER']) {
+      const sent = send.mock.calls.filter(
+        (c) => (c[0] as { sessionId?: string }).sessionId === sessionId,
+      )
+      const methods = sent.map((c) => c[1] as string)
+      const arm = methods.indexOf('Page.setInterceptFileChooserDialog')
+      expect(arm, `${sessionId} is armed`).toBeGreaterThan(-1)
+      expect(arm, 'a silent no-op unless it follows Page.enable on the SAME session').toBeGreaterThan(
+        methods.indexOf('Page.enable'),
+      )
+      expect(methods.indexOf('Page.enable')).toBeGreaterThan(-1)
+      expect(sent[arm]?.[2]).toEqual({ enabled: true })
+    }
+    // The root was armed at attach and is not armed again per frame.
+    expect(
+      send.mock.calls.filter(
+        (c) =>
+          c[1] === 'Page.setInterceptFileChooserDialog' &&
+          (c[0] as { sessionId?: string }).sessionId === undefined,
+      ),
+    ).toHaveLength(0)
+  })
+
+  it('a worker or other non-frame target is not armed', async () => {
+    const send = vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => ({}))
+    ;(chrome.debugger.sendCommand as unknown) = send
+    installCdpEventRouter()
+    const addListener = chrome.debugger.onEvent.addListener as unknown as ReturnType<typeof vi.fn>
+    const emit = addListener.mock.calls.at(-1)?.[0] as (
+      source: { tabId: number },
+      method: string,
+      params: unknown,
+    ) => void
+
+    await acquire(7)
+    await vi.advanceTimersByTimeAsync(0)
+    send.mockClear()
+    emit({ tabId: 7 }, 'Target.attachedToTarget', {
+      sessionId: 'WORKER-1',
+      targetInfo: { targetId: 'W-1', type: 'worker', url: 'https://example.com/w.js' },
+    })
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(send.mock.calls.map((c) => c[1])).not.toContain('Page.setInterceptFileChooserDialog')
   })
 
   it('bounds the same buffers on an auto-attached FRAME session', async () => {

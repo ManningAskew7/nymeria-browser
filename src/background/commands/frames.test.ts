@@ -9,6 +9,7 @@ import {
   sendCommand,
 } from '../debuggerSession'
 import { resetForTests as resetConsole } from '../consoleBuffer'
+import { installDialogOwnership, resetDialogsForTests } from '../dialogs'
 import { resetForTests as resetRefs, resolve as resolveRef, set as setRefs } from '../snapshotRefs'
 import { resetForTests as resetWorlds } from '../worlds'
 
@@ -3083,6 +3084,136 @@ describe('act payload frame attribution (#201)', () => {
     expect(result.ok).toBe(true)
     expect((result.data as { resolved_frame?: string }).resolved_frame).toBe(
       'https://pay.example/card/step-2',
+    )
+  })
+})
+
+describe('a file chooser opened from inside a cross-origin frame (#711)', () => {
+  /**
+   * Chrome's side of it, as measured: interception is per session, so the
+   * click's chooser is reported (and no OS picker opens) only when the
+   * FRAME's own session was armed after its own Page.enable. Unarmed,
+   * nothing is emitted anywhere, which is the bug this pins.
+   */
+  function chooserOnFrameClick() {
+    const inner = installCdpMock()
+    const emit = cdpEmitter()
+    let pageEnabled = false
+    let armed = false
+    const wrapped = vi.fn(async (target: unknown, method: string, params?: Record<string, unknown>) => {
+      const onFrame = (target as { sessionId?: string }).sessionId === FRAME_SESSION
+      if (onFrame && method === 'Page.enable') pageEnabled = true
+      if (onFrame && method === 'Page.setInterceptFileChooserDialog') {
+        armed = pageEnabled && params?.enabled === true
+      }
+      const answer = await inner(target, method, params)
+      if (
+        onFrame &&
+        armed &&
+        method === 'Input.dispatchMouseEvent' &&
+        params?.type === 'mouseReleased'
+      ) {
+        ;(emit as (s: { tabId: number; sessionId?: string }, m: string, p: unknown) => void)(
+          { tabId: TAB, sessionId: FRAME_SESSION },
+          'Page.fileChooserOpened',
+          { frameId: FRAME_TARGET, mode: 'selectSingle', backendNodeId: 9 },
+        )
+      }
+      return answer
+    })
+    ;(chrome.debugger.sendCommand as unknown) = wrapped
+    return wrapped
+  }
+
+  beforeEach(() => {
+    resetDialogsForTests()
+    installDialogOwnership()
+  })
+
+  it('fails the click as intercepted and says the upload selector needs frame=', async () => {
+    chooserOnFrameClick()
+    await attachFrame()
+    setRefs(
+      TAB,
+      new Map([['e1', { backendNodeId: 7, frameTargetId: FRAME_TARGET, role: 'button', name: 'Attach' }]]),
+      TAB_URL,
+    )
+
+    const result = await execAct({ tab_id: TAB, action: 'click', ref: '@e1' })
+
+    expect(result.ok).toBe(false)
+    expect((result.data as { chooser_intercepted?: boolean }).chooser_intercepted).toBe(true)
+    const error = String(result.error)
+    expect(error).toMatch(/no picker opened/i)
+    expect(error).toMatch(/action="upload"/)
+    // A css= selector does not look inside a frame unless frame= names it,
+    // so the remedy must carry the frame, quoted as the page-chosen text it is.
+    expect(error).toContain('plus frame= with text from its frame\'s URL, "https://pay.example/card"')
+  })
+
+  it('still asks for frame= when the frame is known but its URL is not', async () => {
+    // A frame located with an empty URL resolves as null, not as the top
+    // document: the hidden input is still in a frame, and saying nothing
+    // would send the upload selector to the wrong document.
+    chooserOnFrameClick()
+    await sendCommand(TAB, 'Runtime.evaluate', { expression: '1' })
+    cdpEmitter()({ tabId: TAB }, 'Target.attachedToTarget', {
+      sessionId: FRAME_SESSION,
+      targetInfo: { targetId: FRAME_TARGET, type: 'iframe', url: '' },
+    })
+    setRefs(
+      TAB,
+      new Map([['e1', { backendNodeId: 7, frameTargetId: FRAME_TARGET, role: 'button', name: 'Attach' }]]),
+      TAB_URL,
+    )
+
+    const result = await execAct({ tab_id: TAB, action: 'click', ref: '@e1' })
+
+    expect((result.data as { chooser_intercepted?: boolean }).chooser_intercepted).toBe(true)
+    expect(String(result.error)).toContain('pass a css= ref, plus frame= naming the frame it is in)')
+  })
+
+  it('names the frame for a key press too, which carries no target to resolve', async () => {
+    // Enter on a focused "Choose file" button inside the frame: no ref, so
+    // the frame comes from where the keystroke went, not from a resolution.
+    const inner = installCdpMock()
+    const emit = cdpEmitter()
+    ;(chrome.debugger.sendCommand as unknown) = vi.fn(
+      async (target: unknown, method: string, params?: Record<string, unknown>) => {
+        const sessionId = (target as { sessionId?: string }).sessionId
+        const p = (params ?? {}) as { expression?: string; functionDeclaration?: string; type?: string }
+        // The keyboard router: the root's focus read names a frame owner,
+        // and the owner confirms it holds focus.
+        if (method === 'Runtime.evaluate' && p.expression?.includes('activeElement')) {
+          return sessionId
+            ? { result: { value: null } }
+            : { result: { value: { tag: 'iframe', label: '' } } }
+        }
+        if (
+          method === 'Runtime.callFunctionOn' &&
+          p.functionDeclaration?.includes('document.activeElement === this')
+        ) {
+          return { result: { value: true } }
+        }
+        const answer = await inner(target, method, params)
+        if (sessionId === FRAME_SESSION && method === 'Input.dispatchKeyEvent' && p.type === 'keyUp') {
+          ;(emit as (s: { tabId: number; sessionId?: string }, m: string, p: unknown) => void)(
+            { tabId: TAB, sessionId: FRAME_SESSION },
+            'Page.fileChooserOpened',
+            { frameId: FRAME_TARGET, mode: 'selectSingle', backendNodeId: 9 },
+          )
+        }
+        return answer
+      },
+    )
+    await attachFrame()
+
+    const result = await execAct({ tab_id: TAB, action: 'key', value: 'Enter' })
+
+    expect(result.ok).toBe(false)
+    expect((result.data as { chooser_intercepted?: boolean }).chooser_intercepted).toBe(true)
+    expect(String(result.error)).toContain(
+      'plus frame= with text from its frame\'s URL, "https://pay.example/card"',
     )
   })
 })

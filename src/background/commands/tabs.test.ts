@@ -1,13 +1,25 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { expectBeforeunloadAccept } from '../dialogs'
+import {
+  BEST_EFFORT_ATTACH_MS,
+  isAttached,
+  releaseAllHolds,
+  resetForTests as resetDebugger,
+} from '../debuggerSession'
+import { expectBeforeunloadAccept, raceStandingDialog, holdsNavigation } from '../dialogs'
 import { installStatusWatch, resetForTests as resetStatusWatch } from '../statusWatch'
 import { execTabs } from './tabs'
 import { TAB_LOAD_WAIT_MS } from '../settle'
 
-// Only the close-intent seam is stubbed; everything else stays real.
+// Only the close-intent seam is stubbed. The two dialog reads are wrapped so
+// one test can stage a standing dialog; unstaged, they are the real ones.
 vi.mock('../dialogs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../dialogs')>()
-  return { ...actual, expectBeforeunloadAccept: vi.fn() }
+  return {
+    ...actual,
+    expectBeforeunloadAccept: vi.fn(),
+    raceStandingDialog: vi.fn(actual.raceStandingDialog),
+    holdsNavigation: vi.fn(actual.holdsNavigation),
+  }
 })
 
 const TAB = 42
@@ -45,9 +57,8 @@ function installTabsMock(
     state.status = 'complete'
     state.url = 'https://example.com/loaded'
     state.title = 'Loaded'
-    // silentComplete models the load finishing in the window between
-    // waitForTabComplete reading the status and attaching its listener: the
-    // state moves on, but no event is ever delivered to a listener.
+    // silentComplete models a load whose completion event never reaches a
+    // listener: the state moves on, and only a status read can see it.
     if (!silentComplete) for (const l of [...listeners]) l(TAB, { status: 'complete' })
   }
 
@@ -90,6 +101,7 @@ function installTabsMock(
         if (i >= 0) listeners.splice(i, 1)
       },
     },
+    onRemoved: { addListener: vi.fn(), removeListener: vi.fn() },
   }
   ;(chrome.windows as unknown) = {
     update: vi.fn(async () => undefined),
@@ -102,6 +114,8 @@ function installTabsMock(
 beforeEach(() => {
   vi.useRealTimers()
   resetStatusWatch()
+  // create and reload attach now (#712): drop the last test's session.
+  resetDebugger()
 })
 
 type ResponseListener = (details: {
@@ -188,10 +202,9 @@ describe('tabs create', () => {
   })
 
   it('trusts the re-read when the completion lands in the listener gap', async () => {
-    // waitForTabComplete reads the status and only then attaches its listener,
-    // so a completion in between is never delivered and the wait runs to its
-    // bound. Without reconciling against the re-read, the payload would say
-    // `status: "complete"` and `complete: false` in the same breath.
+    // A completion the wait never hears of (the event is not delivered) runs
+    // it to its bound. Without reconciling against the re-read, the payload
+    // would say `status: "complete"` and `complete: false` in the same breath.
     vi.useFakeTimers()
     try {
       installTabsMock({ loadAfterMs: 10, silentComplete: true })
@@ -365,9 +378,17 @@ describe('HTTP status on create and reload (#175)', () => {
     installTabsMock({ loadAfterMs: 10, initialStatus: 'complete' })
     const status = wireStatus()
 
-    const pending = execTabs({ action: 'reload', tab_id: TAB })
-    status({ tabId: TAB, url: 'https://example.com/loaded', statusCode: 404, type: 'main_frame' })
-    const result = await pending
+    // The response belongs to the reload, so it arrives once Chrome has been
+    // asked for one (the command attaches first, #712; an answer from before
+    // the request would be some other load's and is rightly not claimed).
+    const reload = chrome.tabs.reload as unknown as ReturnType<typeof vi.fn>
+    const inner = reload.getMockImplementation() as (...a: unknown[]) => Promise<unknown>
+    reload.mockImplementation(async (...args: unknown[]) => {
+      status({ tabId: TAB, url: 'https://example.com/loaded', statusCode: 404, type: 'main_frame' })
+      return inner(...args)
+    })
+
+    const result = await execTabs({ action: 'reload', tab_id: TAB })
 
     expect(result.ok).toBe(true)
     expect((result.data as { http_status?: number }).http_status).toBe(404)
@@ -522,5 +543,226 @@ describe('tabs zoom (#233)', () => {
     expect(result.ok).toBe(false)
     expect(result.error).toMatch(/zoom requires tab_id/)
     expect(zoomFn('getZoom')).not.toHaveBeenCalled()
+  })
+})
+
+describe('reload is watched, create is not (#712)', () => {
+  it('create leaves the new tab unattached', async () => {
+    // A tab id exists only once its load has begun, so an attach from here
+    // lands mid-load: it missed the page's first requests every time it was
+    // measured, and a later network read then found capture "already live".
+    // Unattached, that first read says capture began with it. (#782 is the
+    // real fix: open the tab blank, then navigate it.)
+    vi.useFakeTimers()
+    installTabsMock({ loadAfterMs: 50 })
+
+    const pending = execTabs({ action: 'create', url: 'https://example.com/' })
+    await vi.advanceTimersByTimeAsync(100)
+
+    expect((await pending).ok).toBe(true)
+    expect(chrome.debugger.attach).not.toHaveBeenCalled()
+  })
+
+  it('reload holds the tab until it returns, whatever the turn does meanwhile', async () => {
+    vi.useFakeTimers()
+    const { finishLoad } = installTabsMock({ initialStatus: 'complete', loadAfterMs: null })
+
+    const pending = execTabs({ action: 'reload', tab_id: TAB })
+    await vi.advanceTimersByTimeAsync(100)
+    // Mid-load: attached, and HELD (the turn-end release cannot take it).
+    expect(isAttached(TAB)).toBe(true)
+    releaseAllHolds()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(chrome.debugger.detach, 'held while the load is in flight').not.toHaveBeenCalled()
+
+    finishLoad()
+    await vi.advanceTimersByTimeAsync(0)
+    expect((await pending).ok).toBe(true)
+    releaseAllHolds()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(chrome.debugger.detach, 'let go once reload returned').toHaveBeenCalledTimes(1)
+  })
+
+  it('reload names a "Leave site?" it now owns, instead of waiting it out', async () => {
+    // The attach is what makes the page's beforeunload OURS. Unraced, the
+    // reload rode its 25 s bound, answered ok with complete: false, and the
+    // dialog's grace default then quietly canceled the reload.
+    vi.useFakeTimers()
+    installTabsMock({ initialStatus: 'complete', loadAfterMs: null })
+    vi.mocked(raceStandingDialog).mockResolvedValueOnce({
+      kind: 'dialog',
+      dialog: {
+        type: 'beforeunload' as const,
+        message: '',
+        url: 'https://example.com/',
+        openedAt: Date.now(),
+        deadlineAt: Date.now() + 60_000,
+      },
+    })
+
+    const pending = execTabs({ action: 'reload', tab_id: TAB })
+    await vi.advanceTimersByTimeAsync(100)
+    const result = await pending
+
+    expect(result.ok).toBe(false)
+    expect(String(result.error)).toMatch(/asked to confirm leaving/)
+    expect(String(result.error)).toMatch(/chrome_dialog\(tab_id=42/)
+    const data = result.data as { dialog?: { type?: string }; url?: string; reloaded?: number }
+    expect(data.dialog?.type).toBe('beforeunload')
+    expect(data.url, 'the tab is still on the document it had').toBe('https://example.com/')
+    expect(data.reloaded, 'nothing was reloaded').toBeUndefined()
+    releaseAllHolds()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(chrome.debugger.detach, 'released on this exit too').toHaveBeenCalledTimes(1)
+  })
+
+  it('reload catches a dialog standing after a wait that finished anyway', async () => {
+    vi.useFakeTimers()
+    installTabsMock({ initialStatus: 'complete', loadAfterMs: 50 })
+    vi.mocked(holdsNavigation).mockReturnValueOnce({
+      type: 'beforeunload' as const,
+      message: '',
+      url: 'https://example.com/',
+      openedAt: Date.now(),
+      deadlineAt: Date.now() + 60_000,
+    })
+
+    const pending = execTabs({ action: 'reload', tab_id: TAB })
+    await vi.advanceTimersByTimeAsync(100)
+
+    expect((await pending).ok).toBe(false)
+  })
+
+  it('asks only about a dialog that holds THIS reload', async () => {
+    // A confirm already up when the reload began is closed by Chrome as it
+    // runs (measured): reloading is how an agent gets out from under one.
+    // Asked about any standing dialog, the reload answered "paused" about a
+    // reload that had worked. `holdsNavigation` (dialogs.test.ts) owns the
+    // rule; here, that both reads are given the moment the reload began.
+    vi.useFakeTimers()
+    vi.setSystemTime(1_700_000_000_000)
+    installTabsMock({ initialStatus: 'complete', loadAfterMs: 50 })
+
+    const pending = execTabs({ action: 'reload', tab_id: TAB })
+    await vi.advanceTimersByTimeAsync(100)
+
+    expect((await pending).ok).toBe(true)
+    expect(vi.mocked(raceStandingDialog).mock.calls.at(-1)?.[2]).toBe(1_700_000_000_000)
+    expect(vi.mocked(holdsNavigation)).toHaveBeenLastCalledWith(TAB, 1_700_000_000_000)
+  })
+
+  it('says the tab closed when it closes under the reload', async () => {
+    vi.useFakeTimers()
+    installTabsMock({ initialStatus: 'complete', loadAfterMs: 50 })
+    const get = chrome.tabs.get as unknown as ReturnType<typeof vi.fn>
+    const reload = chrome.tabs.reload as unknown as ReturnType<typeof vi.fn>
+    const inner = reload.getMockImplementation() as (...a: unknown[]) => Promise<unknown>
+    reload.mockImplementation(async (...args: unknown[]) => {
+      // Gone from here on: every later read finds no tab.
+      get.mockImplementation(async () => {
+        throw new Error('No tab with id: 42.')
+      })
+      return inner(...args)
+    })
+
+    const pending = execTabs({ action: 'reload', tab_id: TAB })
+    await vi.advanceTimersByTimeAsync(100)
+    const result = await pending
+
+    expect(result.ok, 'not a success about a tab that no longer exists').toBe(false)
+    expect(String(result.error)).toMatch(/the tab was closed while it was reloading \(tab_id 42\)/)
+  })
+
+  it('answers at once when Chrome refuses the reload, and leaves no watch armed', async () => {
+    // It used to wait out the watch it had armed: 25 s to say a tab id did
+    // not exist.
+    vi.useFakeTimers()
+    installTabsMock({ initialStatus: 'complete', loadAfterMs: null })
+    ;(chrome.tabs.reload as unknown) = vi.fn(async () => {
+      throw new Error('No tab with id: 42.')
+    })
+
+    let result: Awaited<ReturnType<typeof execTabs>> | undefined
+    void execTabs({ action: 'reload', tab_id: TAB }).then((r) => (result = r))
+    await vi.advanceTimersByTimeAsync(100)
+
+    expect(result?.ok).toBe(false)
+    expect(String(result?.error)).toMatch(/reload failed: .*No tab with id/)
+    releaseAllHolds()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(vi.getTimerCount(), 'no 25 s timer keeping the worker awake').toBe(0)
+  })
+
+  it('leaves the backend room to answer: attach wait plus load wait stays under its 30 s', () => {
+    // `chrome_browser.py::_TIMEOUTS` gives navigate, reload and history 30 s.
+    // Past it the agent gets a bare transport timeout instead of the
+    // command's own honest answer.
+    expect(BEST_EFFORT_ATTACH_MS + TAB_LOAD_WAIT_MS).toBeLessThanOrEqual(28_000)
+  })
+
+  it('reload attaches before asking Chrome to reload', async () => {
+    vi.useFakeTimers()
+    installTabsMock({ initialStatus: 'complete', loadAfterMs: 50 })
+    const attachedAtReload: boolean[] = []
+    const reload = chrome.tabs.reload as unknown as ReturnType<typeof vi.fn>
+    const inner = reload.getMockImplementation() as (...a: unknown[]) => Promise<unknown>
+    reload.mockImplementation(async (...args: unknown[]) => {
+      attachedAtReload.push(isAttached(TAB))
+      return inner(...args)
+    })
+
+    const pending = execTabs({ action: 'reload', tab_id: TAB })
+    await vi.advanceTimersByTimeAsync(100)
+    const result = await pending
+
+    expect(result.ok).toBe(true)
+    expect(attachedAtReload).toEqual([true])
+    releaseAllHolds()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(chrome.debugger.detach).toHaveBeenCalledTimes(1)
+  })
+
+  it('reload still recovers a discarded tab, which refuses the attach', async () => {
+    vi.useFakeTimers()
+    installTabsMock({ initialStatus: 'complete', loadAfterMs: 50 })
+    const get = chrome.tabs.get as unknown as ReturnType<typeof vi.fn>
+    const inner = get.getMockImplementation() as (...a: unknown[]) => Promise<object>
+    let first = true
+    get.mockImplementation(async (...args: unknown[]) => {
+      const tab = await inner(...args)
+      const discarded = first
+      first = false
+      return { ...tab, discarded }
+    })
+
+    const pending = execTabs({ action: 'reload', tab_id: TAB })
+    await vi.advanceTimersByTimeAsync(100)
+    const result = await pending
+
+    expect(result.ok).toBe(true)
+    expect(chrome.tabs.reload).toHaveBeenCalledTimes(1)
+    expect(chrome.debugger.attach).not.toHaveBeenCalled()
+  })
+
+  it('reload still works when Chrome refuses the attach', async () => {
+    vi.useFakeTimers()
+    installTabsMock({ initialStatus: 'complete', loadAfterMs: 50 })
+    ;(chrome.debugger.attach as unknown) = vi.fn(async () => {
+      throw new Error('Another debugger is already attached to the tab with id: 42.')
+    })
+
+    const reloaded = execTabs({ action: 'reload', tab_id: TAB })
+    await vi.advanceTimersByTimeAsync(100)
+    expect(await reloaded).toMatchObject({ ok: true, data: { reloaded: TAB } })
+  })
+
+  it('list, switch, close and zoom attach nothing', async () => {
+    installTabsMock()
+    await execTabs({ action: 'list' })
+    await execTabs({ action: 'switch', tab_id: TAB })
+    await execTabs({ action: 'zoom', tab_id: TAB })
+    await execTabs({ action: 'close', tab_id: TAB })
+    await execTabs({ action: 'create' })
+    expect(chrome.debugger.attach).not.toHaveBeenCalled()
   })
 })

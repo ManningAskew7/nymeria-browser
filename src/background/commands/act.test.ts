@@ -5873,6 +5873,8 @@ describe('file chooser interception', () => {
     expect(error).toMatch(/action="upload"/)
     expect(error).toMatch(/path=/)
     expect(error).not.toMatch(/file_base64|file_name/)
+    // A top-document control: nothing about frames belongs in the remedy.
+    expect(error).not.toMatch(/frame=/)
     expect((result.data as { chooser_intercepted?: boolean }).chooser_intercepted).toBe(true)
   })
 

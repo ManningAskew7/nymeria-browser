@@ -69,9 +69,16 @@ const CAPTURE_DOMAINS = ['Runtime', 'Network', 'Page', 'Log'] as const
  * dialog events. A frame's `alert` still raises `javascriptDialogOpening` on
  * the ROOT session only, and is answered there, so dialog ownership stays
  * where `dialogs.ts` has it. The frame session also starts emitting its own
- * load lifecycle events, which nothing here reads. File-chooser interception
- * is still armed on the root alone, so a file input inside a cross-origin
- * frame is not intercepted (main-repo backlog #711).
+ * load lifecycle events, which nothing here reads.
+ *
+ * File-chooser interception rides the same enable (#711): it is armed PER
+ * SESSION, and a chooser opened from inside a cross-origin frame raises
+ * `Page.fileChooserOpened` on that frame's session only (measured, Chrome
+ * 153: with the root alone armed, nothing fired anywhere and the OS picker
+ * opened). On the headless server browser that is a window nobody can see
+ * or dismiss. So every frame session is armed right after its own
+ * `Page.enable`, and `dialogs.ts` records the event for the TAB whichever
+ * session reported it.
  */
 const FRAME_CAPTURE_DOMAINS = ['Runtime', 'Network', 'Log', 'Page'] as const
 
@@ -551,6 +558,23 @@ export function installFrameTracking(): void {
         ).catch((e: unknown) =>
           logger.warn(`${domain}.enable failed for frame session tab=${tabId}:`, e),
         )
+        // Must FOLLOW this session's own Page.enable, like the root's arm in
+        // `doAttach`, and for the same reason goes out back to back with it
+        // (one session's commands are processed in order). A frame that
+        // refuses keeps the old behavior for that frame: its chooser opens.
+        if (domain === 'Page') {
+          void boundedCdpCall(
+            { tabId, sessionId: p.sessionId },
+            'Page.setInterceptFileChooserDialog',
+            { enabled: true },
+            CDP_CALL_DEADLINE_MS,
+          ).catch((e: unknown) =>
+            logger.warn(
+              `setInterceptFileChooserDialog failed for frame session tab=${tabId}:`,
+              e,
+            ),
+          )
+        }
       }
       return
     }
@@ -1060,6 +1084,86 @@ export async function withSession<T>(tabId: number, fn: () => Promise<T>): Promi
   } finally {
     release(tabId)
   }
+}
+
+/**
+ * How long a navigation waits for its best-effort attach. An attach takes
+ * milliseconds; this is slack for an in-flight detach to finish first.
+ * Deliberately far below `CDP_CALL_DEADLINE_MS`: navigating away is the
+ * recovery for a wedged tab, and it must not ride an attach that tab will
+ * never answer.
+ */
+export const BEST_EFFORT_ATTACH_MS = 2_000
+
+/**
+ * A HOLD for a command that works without a session and works better with
+ * one (#712): `navigate`, `tabs` reload, `history`. They drive the
+ * tab from the browser process, so before this they never attached, and
+ * everything a session sees was lost for the page load they caused: the
+ * download event that says a navigation became a file, the console and
+ * network capture of the load itself, ownership of a `beforeunload` the page
+ * being left raises, and (on a desktop) the debugging banner's reflow, which
+ * landed a command or two into the first read instead.
+ *
+ * Resolves true when the tab is attached and the caller now holds a ref it
+ * MUST `release`; false when it holds nothing. Never throws, because every
+ * way an attach fails is a state these commands must still work in: another
+ * extension's debugger on the tab (DevTools itself does not refuse us,
+ * measured), a page the debugger may not touch (the tab can START on
+ * chrome://newtab), a discarded tab (`TabUnusable`: navigating or
+ * reloading it is the very recovery its error names), or an attach that does
+ * not finish inside `maxMs`. That last one keeps running, so it releases
+ * itself when it lands: a ref nobody releases would pin the debugging banner
+ * for the life of the worker.
+ */
+export async function tryAcquire(tabId: number, maxMs: number): Promise<boolean> {
+  const attempt = acquire(tabId).then(
+    () => true,
+    (e: unknown) => {
+      logger.info(`best-effort attach skipped tab=${tabId}:`, e)
+      return false
+    },
+  )
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const late = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), maxMs)
+  })
+  const held = await Promise.race([attempt, late])
+  if (timer) clearTimeout(timer)
+  if (held === null) {
+    void attempt.then((ok) => {
+      if (ok) release(tabId)
+    })
+    return false
+  }
+  return held
+}
+
+/**
+ * Run `fn` holding a best-effort session (see `tryAcquire`). `fn` is told
+ * whether it got one. The hold is released on every exit, a throw included.
+ */
+export async function withBestEffortSession<T>(
+  tabId: number,
+  fn: (held: boolean) => Promise<T>,
+): Promise<T> {
+  const held = await tryAcquire(tabId, BEST_EFFORT_ATTACH_MS)
+  try {
+    return await fn(held)
+  } finally {
+    if (held) release(tabId)
+  }
+}
+
+/**
+ * Has `domain` answered its enable on this tab's ROOT session? The enables
+ * are fire and forget, so "attached" alone does not say the session can see
+ * the domain's events; a caller about to claim that something did NOT happen
+ * (no download began) needs the stronger fact.
+ */
+export function domainEnabled(tabId: number, domain: string): boolean {
+  const s = sessions.get(tabId)
+  return s?.attached === true && s.domains.has(domain)
 }
 
 export function activeTabs(): number[] {

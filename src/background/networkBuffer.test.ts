@@ -5,7 +5,9 @@ import {
   sendCommand,
 } from './debuggerSession'
 import {
+  downloadShapedSince,
   failuresSince,
+  push,
   installCdpNetworkCapture,
   read,
   resetForTests as resetNetwork,
@@ -235,5 +237,43 @@ describe('frame-session capture (#177)', () => {
     // The root's identically numbered request is untouched by the frame's fate.
     expect(root?.status).toBeUndefined()
     expect(root?.error).toBeUndefined()
+  })
+})
+
+describe('a request shaped like a download nothing has claimed', () => {
+  const doc = (over: Partial<Parameters<typeof push>[1]> = {}) => ({
+    url: 'https://example.com/export',
+    method: 'GET',
+    status: 200,
+    error: 'canceled',
+    resource_type: 'Document',
+    ts: 1_000,
+    ...over,
+  })
+
+  it('is a Document that got a 2xx and was then canceled', () => {
+    push(1, doc())
+
+    expect(downloadShapedSince(1, 1_000)).toBe(true)
+    expect(downloadShapedSince(1, 1_001), 'older than the window').toBe(false)
+    expect(downloadShapedSince(2, 0), 'another tab').toBe(false)
+  })
+
+  it('is not a 204 or a 205, which end a navigation with nothing to save', () => {
+    // navigate reads this as "the server answered 2xx, so this may be a
+    // file": counted, a 204 would warn that a retry could download twice.
+    push(1, doc({ status: 204 }))
+    push(1, doc({ status: 205 }))
+
+    expect(downloadShapedSince(1, 0)).toBe(false)
+  })
+
+  it('is not one a download already claimed, an error page, or a subresource', () => {
+    push(1, doc({ download: true }))
+    push(1, doc({ status: 404 }))
+    push(1, doc({ resource_type: 'Fetch' }))
+    push(1, doc({ error: undefined }))
+
+    expect(downloadShapedSince(1, 0)).toBe(false)
   })
 })

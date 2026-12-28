@@ -68,7 +68,7 @@ interface MockChrome {
     get: ReturnType<typeof vi.fn>
     captureVisibleTab: ReturnType<typeof vi.fn>
     onUpdated: { addListener: ReturnType<typeof vi.fn>; removeListener: ReturnType<typeof vi.fn> }
-    onRemoved: { addListener: ReturnType<typeof vi.fn> }
+    onRemoved: { addListener: ReturnType<typeof vi.fn>; removeListener: ReturnType<typeof vi.fn> }
     _tabs: TabRecord[]
   }
   scripting: { executeScript: ReturnType<typeof vi.fn> }
@@ -157,7 +157,7 @@ function makeMockChrome(): MockChrome {
       }),
       captureVisibleTab: vi.fn(async () => 'data:image/png;base64,aGVsbG8='),
       onUpdated: { addListener: vi.fn(), removeListener: vi.fn() },
-      onRemoved: { addListener: vi.fn() },
+      onRemoved: { addListener: vi.fn(), removeListener: vi.fn() },
     },
     scripting: {
       executeScript: vi.fn(async () => [{ result: { found: true, text: 'mock text' } }]),

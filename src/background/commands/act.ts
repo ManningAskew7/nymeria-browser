@@ -1157,15 +1157,32 @@ function fileInputRefusal(target: string | null): string {
  * wording can therefore say the picker did NOT open, which the old
  * detection-only message had to hedge on; what it must still say is that
  * the action itself ran, so repeating it is the wrong move.
+ *
+ * "An iframe" was only true of same-process frames until #711 armed each
+ * cross-origin frame's own session. `frameUrl` is the frame the TARGET
+ * resolved into (undefined for the top document, null for a frame whose URL
+ * could not be read): the input behind an in-frame control is in that frame,
+ * and a `css=` selector does not look there unless `frame=` names it, so the
+ * remedy has to say so or the upload it recommends misses.
  */
-function fileChooserInterceptedError(action: ActionName, target: string | null): string {
+function fileChooserInterceptedError(
+  action: ActionName,
+  target: string | null,
+  frameUrl?: string | null,
+): string {
+  const where =
+    frameUrl === undefined
+      ? ''
+      : frameUrl
+        ? `, plus frame= with text from its frame's URL, ${frameLabel(frameUrl)}`
+        : ', plus frame= naming the frame it is in'
   return (
     `the ${action} on ${target ?? 'that element'} tried to open the operating ` +
     "system's file chooser. It was intercepted: no picker opened and the user's " +
     'browser is fine, but the page is now waiting for a file selection that will ' +
     `never arrive. Do not repeat the ${action}; it already ran and each repeat ` +
     'just re-triggers the chooser. To attach a file, find the file input behind ' +
-    'this control (usually hidden, so pass a css= ref) and use ' +
+    `this control (usually hidden, so pass a css= ref${where}) and use ` +
     'chrome_act(action="upload", ref=..., path="..."), which puts the file ' +
     'straight into the input.'
   )
@@ -5894,7 +5911,15 @@ async function act(
     return {
       ok: false,
       status: 'error',
-      error: fileChooserInterceptedError(a.action, target ?? pointTarget?.description ?? null),
+      error: fileChooserInterceptedError(
+        a.action,
+        target ?? pointTarget?.description ?? null,
+        // From `extra`, which holds the frame either way: the one the
+        // TARGET resolved into (copied from the resolution facts), or for
+        // ref-less keystrokes (Enter on a focused "Choose file" button) the
+        // one they entered, claimed by the keyboard router.
+        extra.resolved_frame as string | null | undefined,
+      ),
       data: { ...data, chooser_intercepted: true },
     }
   }

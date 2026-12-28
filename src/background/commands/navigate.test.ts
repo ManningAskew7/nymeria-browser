@@ -1,9 +1,21 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { raceStandingDialog, standingDialog } from '../dialogs'
+import {
+  BEST_EFFORT_ATTACH_MS,
+  installCdpEventRouter,
+  isAttached,
+  releaseAllHolds,
+  resetForTests as resetDebugger,
+} from '../debuggerSession'
+import { raceStandingDialog, holdsNavigation } from '../dialogs'
 import { clearTabNav, installNavWatch, resetForTests as resetNavWatch } from '../navWatch'
 import { installStatusWatch, resetForTests as resetStatusWatch } from '../statusWatch'
-import { __test as downloadsTest, resetForTests as resetDownloads } from '../downloads'
+import {
+  __test as downloadsTest,
+  installDownloadWatch,
+  resetForTests as resetDownloads,
+} from '../downloads'
 import { settle } from '../settle'
+import { push as pushNetwork, resetForTests as resetNetwork } from '../networkBuffer'
 import { execNavigate } from './navigate'
 
 // The dialogs seam is mocked so a test can INJECT a dialog opening mid-load;
@@ -13,7 +25,7 @@ vi.mock('../dialogs', async (importOriginal) => {
   return {
     ...actual,
     raceStandingDialog: vi.fn(actual.raceStandingDialog),
-    standingDialog: vi.fn(actual.standingDialog),
+    holdsNavigation: vi.fn(actual.holdsNavigation),
   }
 })
 
@@ -30,6 +42,15 @@ const START = 'https://example.com/'
 const TARGET = 'https://example.org/'
 
 type NavListener = (details: { tabId: number; url: string; frameId: number; error?: string }) => void
+
+/** Another extension's debugger holds the tab: Chrome refuses a second one. */
+function refuseAttach() {
+  const attach = vi.fn(async () => {
+    throw new Error('Another debugger is already attached to the tab with id: 1.')
+  })
+  ;(chrome.debugger.attach as unknown) = attach
+  return attach
+}
 
 /** Re-bind navWatch onto the fresh chrome mock and hand back its listeners. */
 function wireNav() {
@@ -61,8 +82,10 @@ function wireStatus(): ResponseListener {
 
 /**
  * `chrome.tabs` as this command uses it. `get` is read by `waitForTabComplete`
- * (committed path only) and by the final re-read; the FIRST call answers the
- * starting state, later ones where the tab landed.
+ * (committed path only) and by the final re-read; the FIRST call after the
+ * navigation was requested answers the starting state, later ones where the
+ * tab landed. A read BEFORE `tabs.update` (the attach's discard check, #712)
+ * sees the starting state and does not count.
  *
  * `onUpdate` fires inside the `tabs.update` mock: the place a test injects
  * what the navigation DID (started, committed, aborted) via the navWatch
@@ -70,16 +93,25 @@ function wireStatus(): ResponseListener {
  * The outcome is driven by events, never by url comparison, so `landsOn` only
  * feeds what `tabs.get` reports back.
  */
-function installTabsMock(opts: { landsOn: string; status?: string; startUrl?: string; onUpdate?: () => void }) {
-  const { landsOn, status = 'complete', startUrl = START, onUpdate } = opts
+function installTabsMock(opts: {
+  landsOn: string
+  status?: string
+  startUrl?: string
+  onUpdate?: () => void
+  discarded?: boolean
+}) {
+  const { landsOn, status = 'complete', startUrl = START, onUpdate, discarded } = opts
   const title = 'Example Domain'
+  let updated = false
   let asked = false
   const get = vi.fn(async () => {
+    if (!updated) return { id: TAB, url: startUrl, title, status, discarded }
     const url = asked ? landsOn : startUrl
     asked = true
     return { id: TAB, url, title, status }
   })
   const update = vi.fn(async (_id: number, props: { url: string }) => {
+    updated = true
     onUpdate?.()
     return { id: TAB, url: landsOn, title, status, pendingUrl: props.url }
   })
@@ -93,6 +125,10 @@ beforeEach(() => {
   resetNavWatch()
   resetStatusWatch()
   resetDownloads()
+  resetNetwork()
+  // The command attaches now (#712): drop the last test's session and its
+  // linger timer with it.
+  resetDebugger()
   // Restored to no-op above; the default must be "no dialog ever opens",
   // i.e. the raced work simply resolves.
   // Reset, not just re-implemented: a queued `mockImplementationOnce` a test
@@ -103,7 +139,7 @@ beforeEach(() => {
     kind: 'work' as const,
     value: await work,
   }))
-  vi.mocked(standingDialog).mockReturnValue(null)
+  vi.mocked(holdsNavigation).mockReturnValue(null)
   vi.mocked(settle).mockResolvedValue({ settled: true, reason: 'quiet', ms: 260 })
 })
 
@@ -299,7 +335,7 @@ describe('same-document navigation (finding F1)', () => {
     routeMove('https://portal.example/#/users', { before: 'Home', after: 'Users' })
     const dialog = { type: 'confirm', message: 'Discard changes?', url: 'https://portal.example/' }
     // Clear at the belt check after the load wait, standing after the pause.
-    vi.mocked(standingDialog).mockReturnValueOnce(null).mockReturnValue(dialog as never)
+    vi.mocked(holdsNavigation).mockReturnValueOnce(null).mockReturnValue(dialog as never)
 
     const result = await execNavigate({ tab_id: TAB, url: 'https://portal.example/#/users' })
 
@@ -599,10 +635,12 @@ describe('the tab never leaves (no dialog)', () => {
   })
 
   it('an abort after a 2xx is named as the likely download it is, and warns off a retry (#627)', async () => {
-    // No debugger session, so no download event: the status recorder is the
-    // only witness. It cannot confirm a download, so this stays a failure,
-    // but the copy must not send the caller round again.
+    // No debugger session (the attach was refused), so no download event:
+    // the status recorder is the only witness. It cannot confirm a download,
+    // so this stays a failure, but the copy must not send the caller round
+    // again.
     vi.useFakeTimers()
+    refuseAttach()
     const nav = wireNav()
     const status = wireStatus()
     installTabsMock({
@@ -828,7 +866,7 @@ describe('beforeunload holds the navigation (#169)', () => {
     // early-out back to the pre-#169 dishonest success. Whichever way the
     // race goes, a dialog standing NOW is the story.
     installTabsMock({ landsOn: START })
-    vi.mocked(standingDialog).mockReturnValue({
+    vi.mocked(holdsNavigation).mockReturnValue({
       type: 'beforeunload' as const,
       message: '',
       url: START,
@@ -841,5 +879,485 @@ describe('beforeunload holds the navigation (#169)', () => {
     expect(result.ok).toBe(false)
     expect(String(result.error)).toMatch(/asked to confirm leaving/)
     expect((result.data as { url?: string }).url).toBe(START)
+  })
+})
+
+describe('the navigation is watched from its start (#712)', () => {
+  type Emit = (source: { tabId: number }, method: string, params: unknown) => void
+
+  /** The real CDP event path into the download watch. */
+  function wireCdp(): Emit {
+    installCdpEventRouter()
+    installDownloadWatch()
+    const addListener = chrome.debugger.onEvent.addListener as unknown as ReturnType<typeof vi.fn>
+    return addListener.mock.calls.at(-1)?.[0] as Emit
+  }
+
+  const sent = () =>
+    (chrome.debugger.sendCommand as unknown as ReturnType<typeof vi.fn>).mock.calls.map(
+      (c) => c[1] as string,
+    )
+
+  /** A navigation Chrome turns into a file: it starts, then aborts. */
+  function abortsOnUpdate(
+    nav: ReturnType<typeof wireNav>,
+    extra?: () => void,
+    error = 'net::ERR_ABORTED',
+  ) {
+    return () => {
+      nav.beforeNavigate({ tabId: TAB, url: TARGET, frameId: 0 })
+      extra?.()
+      nav.errorOccurred({ tabId: TAB, url: TARGET, frameId: 0, error })
+    }
+  }
+
+  it('attaches and enables Page BEFORE asking Chrome to navigate', async () => {
+    // After would be too late for the two things the attach is for: the
+    // request that starts the load, and a download decided by its answer.
+    const nav = wireNav()
+    const seen: { attached: boolean; page: boolean }[] = []
+    installTabsMock({
+      landsOn: TARGET,
+      onUpdate: () => {
+        seen.push({ attached: isAttached(TAB), page: sent().includes('Page.enable') })
+        nav.beforeNavigate({ tabId: TAB, url: TARGET, frameId: 0 })
+        nav.committed({ tabId: TAB, url: TARGET, frameId: 0 })
+      },
+    })
+
+    const result = await execNavigate({ tab_id: TAB, url: TARGET })
+
+    expect(result.ok).toBe(true)
+    expect(seen).toEqual([{ attached: true, page: true }])
+    expect(chrome.debugger.attach).toHaveBeenCalledTimes(1)
+  })
+
+  it('holds the tab until the outcome is known, whatever the turn does meanwhile', async () => {
+    // The download is decided by the ANSWER, well after the request went
+    // out: a hold dropped once the navigation had started would be gone by
+    // the time there was anything to see.
+    vi.useFakeTimers()
+    const nav = wireNav()
+    installTabsMock({
+      landsOn: TARGET,
+      onUpdate: () => nav.beforeNavigate({ tabId: TAB, url: TARGET, frameId: 0 }),
+    })
+
+    const pending = execNavigate({ tab_id: TAB, url: TARGET })
+    await vi.advanceTimersByTimeAsync(500)
+    expect(isAttached(TAB)).toBe(true)
+    releaseAllHolds()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(chrome.debugger.detach, 'held while the navigation is in flight').not.toHaveBeenCalled()
+
+    nav.committed({ tabId: TAB, url: TARGET, frameId: 0 })
+    await vi.advanceTimersByTimeAsync(100)
+    expect((await pending).ok).toBe(true)
+    releaseAllHolds()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(chrome.debugger.detach, 'let go once it returned').toHaveBeenCalledTimes(1)
+  })
+
+  it('says the tab closed when it closes after the navigation committed', async () => {
+    // The commit record would still answer: `ok`, `complete: false`, and the
+    // url of the page the tab was on BEFORE, about a tab that is gone.
+    vi.useFakeTimers()
+    const nav = wireNav()
+    const { get } = installTabsMock({
+      landsOn: TARGET,
+      status: 'loading',
+      onUpdate: () => {
+        nav.beforeNavigate({ tabId: TAB, url: TARGET, frameId: 0 })
+        nav.committed({ tabId: TAB, url: TARGET, frameId: 0 })
+        get.mockImplementation(async () => {
+          throw new Error('No tab with id: 1.')
+        })
+      },
+    })
+
+    const pending = execNavigate({ tab_id: TAB, url: TARGET })
+    await vi.advanceTimersByTimeAsync(500)
+    const result = await pending
+
+    expect(result.ok).toBe(false)
+    expect(String(result.error)).toMatch(/the tab was closed while the navigation to .* was in flight/)
+  })
+
+  it('asks only about a dialog that holds THIS navigation', async () => {
+    // A confirm already up when the navigation began is closed by Chrome as
+    // it starts; `holdsNavigation` (dialogs.test.ts) owns the rule, and both
+    // reads here must be given the moment the navigation began.
+    vi.useFakeTimers()
+    vi.setSystemTime(1_700_000_000_000)
+    const nav = wireNav()
+    installTabsMock({
+      landsOn: TARGET,
+      onUpdate: () => {
+        nav.beforeNavigate({ tabId: TAB, url: TARGET, frameId: 0 })
+        nav.committed({ tabId: TAB, url: TARGET, frameId: 0 })
+      },
+    })
+
+    const pending = execNavigate({ tab_id: TAB, url: TARGET })
+    await vi.advanceTimersByTimeAsync(100)
+
+    expect((await pending).ok).toBe(true)
+    expect(vi.mocked(raceStandingDialog).mock.calls.at(-1)?.[2]).toBe(1_700_000_000_000)
+    expect(vi.mocked(holdsNavigation)).toHaveBeenLastCalledWith(TAB, 1_700_000_000_000)
+  })
+
+  it('confirms a download on a tab nothing had touched before this navigate', async () => {
+    // The whole point of the item. Chrome reports a download only to a
+    // session that is attached with Page enabled when it begins, so the
+    // event below is emitted only if the command had done both by the time
+    // it asked for the navigation. Before #712 this was "started but never
+    // arrived", and the agent's retry downloaded the file twice.
+    vi.useFakeTimers()
+    const nav = wireNav()
+    const emit = wireCdp()
+    installTabsMock({
+      landsOn: START,
+      onUpdate: abortsOnUpdate(nav, () => {
+        if (isAttached(TAB) && sent().includes('Page.enable')) {
+          emit({ tabId: TAB }, 'Page.downloadWillBegin', {
+            frameId: 'F',
+            guid: 'g-first',
+            url: TARGET,
+            suggestedFilename: 'report.pdf',
+          })
+        }
+      }),
+    })
+
+    const pending = execNavigate({ tab_id: TAB, url: TARGET })
+    await vi.advanceTimersByTimeAsync(2_100)
+    const result = await pending
+
+    expect(result.ok).toBe(true)
+    const data = result.data as { navigated?: boolean; downloads?: { suggested_filename?: string }[] }
+    expect(data.navigated).toBe(false)
+    expect(data.downloads?.map((d) => d.suggested_filename)).toEqual(['report.pdf'])
+  })
+
+  it('still navigates, with the same payload, when the attach is refused', async () => {
+    // Another debugger on the tab, a page the debugger may not touch: none of
+    // them is a reason a navigation driven from the browser process fails.
+    const attach = refuseAttach()
+    const nav = wireNav()
+    const tabs = installTabsMock({
+      landsOn: TARGET,
+      onUpdate: () => {
+        nav.beforeNavigate({ tabId: TAB, url: TARGET, frameId: 0 })
+        nav.committed({ tabId: TAB, url: TARGET, frameId: 0 })
+      },
+    })
+
+    const result = await execNavigate({ tab_id: TAB, url: TARGET })
+
+    expect(attach).toHaveBeenCalledTimes(1)
+    expect(tabs.update).toHaveBeenCalledWith(TAB, { url: TARGET })
+    expect(result).toMatchObject({
+      ok: true,
+      data: { tab_id: TAB, url: TARGET, title: 'Example Domain', complete: true },
+    })
+    expect(isAttached(TAB)).toBe(false)
+  })
+
+  it('navigates a discarded tab without attaching: the navigation is its recovery', async () => {
+    const nav = wireNav()
+    const tabs = installTabsMock({
+      landsOn: TARGET,
+      discarded: true,
+      onUpdate: () => {
+        nav.beforeNavigate({ tabId: TAB, url: TARGET, frameId: 0 })
+        nav.committed({ tabId: TAB, url: TARGET, frameId: 0 })
+      },
+    })
+
+    const result = await execNavigate({ tab_id: TAB, url: TARGET })
+
+    expect(result.ok).toBe(true)
+    expect(tabs.update).toHaveBeenCalledTimes(1)
+    expect(chrome.debugger.attach, 'a discarded tab is refused before the attach').not.toHaveBeenCalled()
+  })
+
+  it('does not ride an attach Chrome never answers: it navigates without it', async () => {
+    // Navigating away is the recovery for a wedged tab, so the attach gets a
+    // short bound of its own, far below the 15 s every CDP call gets.
+    vi.useFakeTimers()
+    ;(chrome.debugger.attach as unknown) = vi.fn(() => new Promise<never>(() => {}))
+    const nav = wireNav()
+    const tabs = installTabsMock({
+      landsOn: TARGET,
+      onUpdate: () => {
+        nav.beforeNavigate({ tabId: TAB, url: TARGET, frameId: 0 })
+        nav.committed({ tabId: TAB, url: TARGET, frameId: 0 })
+      },
+    })
+
+    const pending = execNavigate({ tab_id: TAB, url: TARGET })
+    await vi.advanceTimersByTimeAsync(BEST_EFFORT_ATTACH_MS - 1)
+    expect(tabs.update, 'still waiting for the attach').not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(2)
+    const result = await pending
+
+    expect(tabs.update).toHaveBeenCalledTimes(1)
+    expect(result.ok).toBe(true)
+  })
+
+  it('attaches nothing for a request it refuses outright', async () => {
+    await execNavigate({ tab_id: TAB, url: 'javascript:alert(1)' })
+    await execNavigate({ url: TARGET })
+
+    expect(chrome.debugger.attach).not.toHaveBeenCalled()
+  })
+
+  describe('the hold is released on every way out', () => {
+    // A ref nobody releases pins Chrome's "being debugged" banner for the
+    // life of the worker. `releaseAllHolds` (the turn-end release) detaches
+    // only a session with NO holder, so one detach here proves the release.
+    const expectReleased = () => {
+      expect(isAttached(TAB), 'attached while it ran').toBe(true)
+      releaseAllHolds()
+      expect(chrome.debugger.detach).toHaveBeenCalledTimes(1)
+    }
+
+    it('a load that commits', async () => {
+      const nav = wireNav()
+      installTabsMock({
+        landsOn: TARGET,
+        onUpdate: () => {
+          nav.beforeNavigate({ tabId: TAB, url: TARGET, frameId: 0 })
+          nav.committed({ tabId: TAB, url: TARGET, frameId: 0 })
+        },
+      })
+      await execNavigate({ tab_id: TAB, url: TARGET })
+      expectReleased()
+    })
+
+    it('a same-document move', async () => {
+      const nav = wireNav()
+      installTabsMock({
+        landsOn: `${START}#b`,
+        onUpdate: () => nav.fragmentUpdated({ tabId: TAB, url: `${START}#b`, frameId: 0 }),
+      })
+      const result = await execNavigate({ tab_id: TAB, url: `${START}#b` })
+      expect((result.data as { same_document?: boolean }).same_document).toBe(true)
+      expectReleased()
+    })
+
+    it('a navigation that never starts', async () => {
+      vi.useFakeTimers()
+      wireNav()
+      installTabsMock({ landsOn: START })
+      const pending = execNavigate({ tab_id: TAB, url: TARGET })
+      await vi.advanceTimersByTimeAsync(2_100)
+      expect((await pending).ok).toBe(false)
+      expectReleased()
+    })
+
+    it('a navigation that starts and dies', async () => {
+      vi.useFakeTimers()
+      const nav = wireNav()
+      installTabsMock({ landsOn: START, onUpdate: abortsOnUpdate(nav) })
+      const pending = execNavigate({ tab_id: TAB, url: TARGET })
+      await vi.advanceTimersByTimeAsync(2_100)
+      expect((await pending).ok).toBe(false)
+      expectReleased()
+    })
+
+    it('a dialog that holds the tab', async () => {
+      wireNav()
+      installTabsMock({ landsOn: START })
+      vi.mocked(raceStandingDialog).mockResolvedValueOnce({
+        kind: 'dialog',
+        dialog: { type: 'beforeunload', message: '', openedAt: Date.now() },
+      } as never)
+      expect((await execNavigate({ tab_id: TAB, url: TARGET })).ok).toBe(false)
+      expectReleased()
+    })
+
+    it('a tab Chrome refuses to navigate (the command throws)', async () => {
+      wireNav()
+      installTabsMock({ landsOn: START })
+      ;(chrome.tabs.update as unknown) = vi.fn(async () => {
+        throw new Error('No tab with id: 1.')
+      })
+      await expect(execNavigate({ tab_id: TAB, url: TARGET })).rejects.toThrow(/No tab with id/)
+      expectReleased()
+    })
+  })
+
+  describe('an abort the session watched', () => {
+    async function abortedWith(statusCode?: number, chromeError?: string) {
+      vi.useFakeTimers()
+      const nav = wireNav()
+      const status = wireStatus()
+      installTabsMock({
+        landsOn: START,
+        onUpdate: abortsOnUpdate(
+          nav,
+          () => {
+            if (statusCode !== undefined) {
+              status({ tabId: TAB, url: TARGET, statusCode, type: 'main_frame' })
+            }
+          },
+          chromeError,
+        ),
+      })
+      const pending = execNavigate({ tab_id: TAB, url: TARGET })
+      await vi.advanceTimersByTimeAsync(2_100)
+      return pending
+    }
+
+    it('after a 2xx says no download was reported, without calling a retry safe', async () => {
+      // The unwatched copy ("the file is most likely saving, do not navigate
+      // again") is a guess made for want of a witness. Here there was one,
+      // and it saw no download: repeating the guess would stop the agent
+      // from retrying a load that was simply canceled. But the witness is a
+      // pair of deprecated events, and a 2xx that never arrives is exactly
+      // how a download reads, so the copy says what a retry risks: told
+      // flatly that nothing downloaded, an agent on a Chrome that had dropped
+      // those events would fetch every file twice. It must not point at
+      // chrome_health, whose download list is filled by the same events.
+      const result = await abortedWith(200)
+
+      expect(result.ok).toBe(false)
+      const error = String(result.error)
+      expect(error).toMatch(/started but never arrived/)
+      expect(error).toMatch(/after the server answered 200/)
+      expect(error).toMatch(/was watching and reported no download/)
+      expect(error).not.toMatch(/do not navigate again/)
+      expect(error).not.toMatch(/most likely saving/)
+      expect(error).toMatch(/net::ERR_ABORTED/)
+      expect(error).toMatch(/most likely canceled the load/)
+      expect(error).toMatch(/is also exactly how a download looks/)
+      expect(error).toMatch(/navigating again may download it a second time/)
+      expect(error).not.toMatch(/chrome_health/)
+      expect((result.data as { http_status?: number }).http_status).toBe(200)
+    })
+
+    it('hedges from its own network record when no status grant shows the 2xx', async () => {
+      // The page-status grant is opt-in, and most desktops have not given
+      // it. The session that watched the navigation recorded the answer
+      // itself: a Document that got a 2xx and was then canceled, which no
+      // download claimed. Without this, the commonest configuration was told
+      // flatly that the load had been canceled.
+      vi.useFakeTimers()
+      const nav = wireNav()
+      installTabsMock({
+        landsOn: START,
+        onUpdate: abortsOnUpdate(nav, () => {
+          pushNetwork(TAB, {
+            url: TARGET,
+            method: 'GET',
+            status: 200,
+            error: 'canceled',
+            resource_type: 'Document',
+            ts: Date.now(),
+          })
+        }),
+      })
+      const pending = execNavigate({ tab_id: TAB, url: TARGET })
+      await vi.advanceTimersByTimeAsync(2_100)
+      const result = await pending
+      const error = String(result.error)
+
+      expect((result.data as { http_status?: number }).http_status).toBeUndefined()
+      expect(error).toMatch(/reported no download/)
+      expect(error).toMatch(/is also exactly how a download looks/)
+      expect(error).toMatch(/navigating again may download it a second time/)
+    })
+
+    it('does not hedge over a 2xx request from before this navigation', async () => {
+      vi.useFakeTimers()
+      pushNetwork(TAB, {
+        url: 'https://example.com/earlier.zip',
+        method: 'GET',
+        status: 200,
+        error: 'canceled',
+        resource_type: 'Document',
+        ts: Date.now() - 5_000,
+      })
+      const error = String((await abortedWith()).error)
+
+      expect(error).toMatch(/reported no download, so the site or an extension canceled the load/)
+      expect(error).not.toMatch(/how a download looks/)
+    })
+
+    it('after a 204 has no download to hedge about', async () => {
+      // 204 and 205 end a navigation with nothing to load and nothing to
+      // save: the hedge would only send the agent looking for a file.
+      const error = String((await abortedWith(204)).error)
+
+      expect(error).toMatch(/after the server answered 204/)
+      expect(error).toMatch(/reported no download, so the site or an extension canceled the load/)
+      expect(error).not.toMatch(/how a download looks/)
+    })
+
+    it('leaves a connection error to speak for itself', async () => {
+      // "The site or an extension canceled the load" is a reading of
+      // ERR_ABORTED. Said about a refused connection it names the wrong
+      // cause beside the right one.
+      const error = String((await abortedWith(undefined, 'net::ERR_CONNECTION_REFUSED')).error)
+
+      expect(error).toMatch(/net::ERR_CONNECTION_REFUSED/)
+      expect(error).toMatch(/reported no download; the error Chrome reported is the cause/)
+      expect(error).not.toMatch(/canceled the load/)
+      expect(error).toMatch(/The tab is still on/)
+    })
+
+    it('with no status drops the download from the list of causes', async () => {
+      const error = String((await abortedWith()).error)
+
+      expect(error).toMatch(/reported no download/)
+      expect(error).not.toMatch(/triggered a download/)
+      expect(error).not.toMatch(/after the server answered/)
+    })
+
+    it('keeps the unwatched copy when the attach landed only after the navigation began', async () => {
+      // The attach outlived its wait, so the navigation went ahead without
+      // it; it then landed mid-flight, Page answering and all. A session that
+      // arrived late did not see the start, and cannot vouch for "no
+      // download".
+      vi.useFakeTimers()
+      let land: () => void = () => {}
+      ;(chrome.debugger.attach as unknown) = vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            land = resolve
+          }),
+      )
+      const nav = wireNav()
+      const status = wireStatus()
+      installTabsMock({
+        landsOn: START,
+        onUpdate: abortsOnUpdate(nav, () => {
+          status({ tabId: TAB, url: TARGET, statusCode: 200, type: 'main_frame' })
+          land()
+        }),
+      })
+
+      const pending = execNavigate({ tab_id: TAB, url: TARGET })
+      await vi.advanceTimersByTimeAsync(BEST_EFFORT_ATTACH_MS + 2_100)
+      const error = String((await pending).error)
+
+      expect(isAttached(TAB), 'the late attach did land').toBe(true)
+      expect(error).toMatch(/do not navigate again/)
+      expect(error).not.toMatch(/reported no download/)
+    })
+
+    it('keeps the unwatched copy when Page never answered its enable', async () => {
+      // Attached is not watching: the enables are fire and forget, and a
+      // session whose Page domain is not answering cannot see a download.
+      ;(chrome.debugger.sendCommand as unknown) = vi.fn(async (_t: unknown, method: string) => {
+        if (method === 'Page.enable') throw new Error('Page.enable refused')
+        return {}
+      })
+      const error = String((await abortedWith(200)).error)
+
+      expect(error).toMatch(/do not navigate again/)
+      expect(error).not.toMatch(/reported no download/)
+    })
   })
 })
